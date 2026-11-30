@@ -83,7 +83,7 @@ struct Tab {
     format: Option<Format>,
     as_it_came: bool,
     wrap: bool,
-    /// The variables listed to switch a `{{…}}` clicked to.
+    /// The variables listed for a `{{…}}` clicked or typed.
     var_menu: Option<VarClick>,
 }
 
@@ -530,6 +530,22 @@ pub fn show(app: &mut SheetApp, outer: &mut Ui, (uid, sheet): (u64, usize)) {
     let mut look = Look { format: tab.format, as_it_came: tab.as_it_came, wrap: tab.wrap };
     let mut stash = std::mem::take(&mut tab.stash);
     let mut var_menu = tab.var_menu.take();
+    // While the list of variables shows, the arrow keys, Enter, Tab and Esc are its, before a field
+    // takes them.
+    if let Some(m) = var_menu.as_mut() {
+        let none = egui::Modifiers::NONE;
+        ui.input_mut(|i| {
+            if m.rows > 0 && i.consume_key(none, egui::Key::ArrowDown) {
+                m.step = 1;
+            } else if m.rows > 0 && i.consume_key(none, egui::Key::ArrowUp) {
+                m.step = -1;
+            }
+            if m.lit.is_some() && m.rows > 0 {
+                m.enter = i.consume_key(none, egui::Key::Enter) || i.consume_key(none, egui::Key::Tab);
+            }
+            m.esc = i.consume_key(none, egui::Key::Escape);
+        });
+    }
     let before = req.clone();
     let scope = scope(app, uid);
     // A file the request sends is named relative to the request's own file.
@@ -580,8 +596,9 @@ pub fn show(app: &mut SheetApp, outer: &mut Ui, (uid, sheet): (u64, usize)) {
     // The answer of the request shown (another's waits until it shows again).
     let call = app.api.tabs.get(&uid).and_then(|tab| tab.call.as_ref()).filter(|c| c.index == index);
     answer(ui, (uid, lang, &t), call, (&mut answer_view, &mut look), &mut acts);
-    // A click on a `{{…}}` lists the variables to switch it to; an edit closes the list, and a
-    // switch its field didn't take (it went out of view) is dropped.
+    // A click on a `{{…}}` (or Ctrl+Space) lists the variables; an edit closes the list (but for
+    // one typed, which it follows), and a switch its field didn't take (it went out of view) is
+    // dropped.
     let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d| {
         if d.get_temp::<VarSwap>(egui::Id::unique(VAR_SWAP)).is_some_and(|s| s.frame + 2 < frame) {
@@ -589,8 +606,8 @@ pub fn show(app: &mut SheetApp, outer: &mut Ui, (uid, sheet): (u64, usize)) {
         }
     });
     if let Some(click) = ui.ctx().data_mut(|d| d.remove_temp::<VarClick>(egui::Id::unique(VAR_CLICK))) {
-        var_menu = Some(click);
-    } else if req != before {
+        var_menu = Some(VarClick { opened: frame, ..click });
+    } else if req != before && var_menu.as_ref().is_some_and(|m| m.typing.is_none()) {
         var_menu = None;
     }
     let own: Vec<(String, String)> = file_vars.iter().chain(&req.vars).cloned().collect();
@@ -756,7 +773,7 @@ fn request_bar(
         let mut marked = var_layouter(mono(13.5), (missing, t));
         let field =
             egui::TextEdit::singleline(&mut req.url).font(mono(13.5)).desired_width(url_w).hint_text("https://{{Domain}}/path").layouter(&mut marked);
-        let address = ui.add(field).accessible_name(lang.tr("Address"));
+        let address = show_named(ui, field, lang.tr("Address"));
         var_field(ui, &address, &mut req.url);
         let size = vec2(button_w, 26.0);
         if busy {
@@ -886,24 +903,47 @@ fn var_spans(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
     out
 }
 
-/// Where a field notes the `{{…}}` a click landed in, for the tab to list the variables to switch
-/// it to; and where the switch chosen waits for that field.
+/// Where a field notes what asked for the list of variables (a click on a `{{…}}`, Ctrl+Space),
+/// for the tab to show it; where the variable chosen waits for that field; and, while a variable
+/// is typed, where the list asks the field what is typed of it and the field tells it.
 const VAR_CLICK: &str = "monun.api.var_click";
 const VAR_SWAP: &str = "monun.api.var_swap";
+const VAR_FOLLOW: &str = "monun.api.var_follow";
+const VAR_FOLLOWED: &str = "monun.api.var_followed";
 
-/// A click on a `{{…}}` of a field: the variable's name, where the click was, and the field (its
-/// id) and the `{{…}}` in it (its bytes and text), for a switch to replace.
+/// The list of variables asked for in a field: by a click on a `{{…}}` (or Ctrl+Space in one), to
+/// switch it; or by Ctrl+Space where one is typed (or anywhere else), to put one in.
 #[derive(Clone, Default)]
 struct VarClick {
+    /// The variable's name in the `{{…}}`, or what is typed of it.
     name: String,
+    /// Where the list's corner goes.
     at: egui::Pos2,
+    /// The field (its id), and the bytes the variable chosen goes in for (the `{{…}}`, or what is
+    /// typed of one) with the text they hold.
     field: u64,
     range: std::ops::Range<usize>,
     text: String,
+    /// Typed: how many bytes of `range` its `{{` is (0 where none is typed). What is typed after
+    /// it narrows the list, which follows the caret; `None` for a `{{…}}` to switch.
+    typing: Option<usize>,
+    /// The frame it opened in.
+    opened: u64,
+    /// The row lit (the arrow keys move it; Enter or Tab chooses it), how many rows showed, and
+    /// the frames left to bring the lit row into view (`center`: to the list's middle).
+    lit: Option<usize>,
+    rows: usize,
+    scroll: u8,
+    center: bool,
+    /// Keys pressed for it this frame, taken before a field could: an arrow (up -1, down 1),
+    /// Enter or Tab, Esc.
+    step: i8,
+    enter: bool,
+    esc: bool,
 }
 
-/// A switch chosen: in the field `field`, the `{{…}}` at `range` (if it still reads `text`) becomes
-/// `with`; chosen at `frame`.
+/// A variable chosen: in the field `field`, the bytes at `range` (if they still read `text`)
+/// become `with`; chosen at `frame`.
 #[derive(Clone, Default)]
 struct VarSwap {
     field: u64,
@@ -913,34 +953,101 @@ struct VarSwap {
     frame: u64,
 }
 
-/// After a field of `text` is drawn: the switch chosen for it is made, and a click that put its
-/// caret inside a `{{…}}` (not a selection) is noted for the tab to list the variables to switch
-/// it to. `true` when `text` changed.
-pub(super) fn var_field(ui: &Ui, field: &egui::Response, text: &mut String) -> bool {
+/// A variable being typed in the field `field`: from `start`, its `{{` (`opener` bytes of it).
+#[derive(Clone, Default)]
+struct VarFollow {
+    field: u64,
+    start: usize,
+    opener: usize,
+}
+
+/// What the field typed in holds of the variable now (its bytes and their text); `None` once the
+/// caret left it.
+#[derive(Clone, Default)]
+struct VarFollowed {
+    field: u64,
+    got: Option<(std::ops::Range<usize>, String)>,
+}
+
+/// What of a variable is typed in `text` from `start` to the caret (`caret`): its `{{` (`opener`
+/// bytes of it, none typed: 0) and a name begun, with nothing that ends it.
+fn typed_at(text: &str, start: usize, opener: usize, caret: usize) -> Option<(std::ops::Range<usize>, String)> {
+    let head = text.get(start..caret)?;
+    let name = head.get(opener..)?;
+    let ends = |c: char| matches!(c, '{' | '}' | '\r' | '\n') || (opener == 0 && c.is_whitespace());
+    (head.starts_with("{{".get(..opener)?) && !name.contains(ends)).then(|| (start..caret, head.to_string()))
+}
+
+/// A field shown with `edit`, named `name` for a screen reader.
+pub(super) fn show_named(ui: &mut Ui, edit: egui::TextEdit<'_>, name: &str) -> egui::text_edit::TextEditOutput {
+    let mut out = edit.show(ui);
+    out.response.response = out.response.response.clone().accessible_name(name);
+    out
+}
+
+/// After a field of `text` is drawn (`out`): the variable chosen for it goes in (the caret after
+/// it); what is typed of a variable the list follows is told; and a click that put the caret inside
+/// a `{{…}}` (not a selection), or Ctrl+Space, is noted for the tab to list the variables. `true`
+/// when `text` changed.
+pub(super) fn var_field(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &mut String) -> bool {
+    let field = &out.response.response;
+    let ctx = ui.ctx();
     let id = field.id.value();
-    let mut changed = false;
-    let swap = ui.ctx().data_mut(|d| d.get_temp::<VarSwap>(egui::Id::unique(VAR_SWAP))).filter(|s| s.field == id);
+    let swap = ctx.data_mut(|d| d.get_temp::<VarSwap>(egui::Id::unique(VAR_SWAP))).filter(|s| s.field == id);
     if let Some(swap) = swap {
-        ui.ctx().data_mut(|d| d.remove_temp::<VarSwap>(egui::Id::unique(VAR_SWAP)));
-        if text.get(swap.range.clone()) == Some(swap.text.as_str()) {
-            text.replace_range(swap.range, &swap.with);
-            changed = true;
+        ctx.data_mut(|d| d.remove_temp::<VarSwap>(egui::Id::unique(VAR_SWAP)));
+        if text.get(swap.range.clone()) != Some(swap.text.as_str()) {
+            return false;
         }
+        let start = swap.range.start;
+        text.replace_range(swap.range, &swap.with);
+        let caret = text.get(..start).map_or(0, |s| s.chars().count()) + swap.with.chars().count();
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, field.id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+            state.store(ctx, field.id);
+        }
+        field.request_focus();
+        return true;
     }
-    if !field.clicked() {
-        return changed;
+    let caret = out.state.cursor.char_range().filter(|r| r.primary.index == r.secondary.index).map(|r| r.primary.index.0);
+    let byte = caret.map(|c| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b));
+    if let Some(follow) = ctx.data_mut(|d| d.get_temp::<VarFollow>(egui::Id::unique(VAR_FOLLOW))).filter(|f| f.field == id) {
+        let got = byte.and_then(|b| typed_at(text, follow.start, follow.opener, b));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(VAR_FOLLOWED), VarFollowed { field: id, got }));
     }
-    let Some(at) = field.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) else { return changed };
-    let Some(range) = egui::TextEdit::load_state(ui.ctx(), field.id).and_then(|s| s.cursor.char_range()) else { return changed };
-    if range.primary.index != range.secondary.index {
-        return changed;
-    }
-    let byte = text.char_indices().nth(range.primary.index.0).map_or(text.len(), |(b, _)| b);
-    if let Some((r, name)) = var_spans(text).into_iter().find(|(r, _)| r.start < byte && byte < r.end) {
-        let click = VarClick { name: name.to_string(), at, field: id, text: text.get(r.clone()).unwrap_or_default().to_string(), range: r };
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(VAR_CLICK), click));
-    }
-    changed
+    // The field the keys go to (`has_focus` also asks that the window be in front).
+    let keyed = ctx.memory(|m| m.has_focus(field.id));
+    let asked = keyed && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Space));
+    let (Some(byte), true) = (byte, asked || field.clicked()) else { return false };
+    let inside = var_spans(text).into_iter().find(|(r, name)| r.start < byte && byte < r.end && !name.contains('{'));
+    let click = match inside {
+        Some((r, name)) => {
+            VarClick { name: name.to_string(), text: text.get(r.clone()).unwrap_or_default().to_string(), range: r, ..VarClick::default() }
+        }
+        None if asked => {
+            // After a `{{` typed, what follows it is the name begun; elsewhere one goes in at the
+            // caret.
+            let open = text.get(..byte).and_then(|b| b.rfind("{{")).filter(|o| typed_at(text, *o, 2, byte).is_some());
+            let (start, opener) = open.map_or((byte, 0), |o| (o, 2));
+            let Some((range, typed)) = typed_at(text, start, opener, byte) else { return false };
+            let name = typed.get(opener..).unwrap_or_default().trim().to_string();
+            VarClick { name, range, text: typed, typing: Some(opener), ..VarClick::default() }
+        }
+        None => return false,
+    };
+    // Under the click, or under the variable's start.
+    let at = if asked {
+        let start = text.get(..click.range.start).map_or(0, |s| s.chars().count());
+        let r = out.galley.pos_from_cursor(egui::text::CCursor::new(start));
+        let x = (out.galley_pos.x + r.left()).clamp(field.rect.left(), field.rect.right());
+        let y = (out.galley_pos.y + r.bottom()).min(field.rect.bottom());
+        egui::pos2(x, y + 2.0)
+    } else {
+        let Some(p) = field.interact_pointer_pos().or_else(|| ctx.pointer_latest_pos()) else { return false };
+        p + vec2(0.0, 12.0)
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(VAR_CLICK), VarClick { at, field: id, ..click }));
+    false
 }
 
 /// A variable's value as the list shows it: on one line, cut short; a hidden one as dots.
@@ -964,32 +1071,47 @@ fn cells(s: &str) -> usize {
     s.chars().map(|c| if u32::from(c) >= 0x1100 { 2 } else { 1 }).sum()
 }
 
-/// A variable in the list: its name (filled out to `width` cells, so the values line up), its
-/// value, and where it is (`place`, when that tells it apart); dim when the request doesn't read
-/// it (`read`), highlighted when it is the one clicked (`current`).
-fn choice_row(
-    ui: &mut Ui,
-    (name, value, place): (&str, &str, Option<&str>),
-    (current, read): (bool, bool),
-    (t, width): (&Tokens, usize),
-) -> egui::Response {
-    let format = |font_id: FontId, color: egui::Color32| egui::TextFormat { font_id, color, ..Default::default() };
-    let mut job = egui::text::LayoutJob::default();
-    job.append(name, 0.0, format(mono(13.0), if read { t.accent_text } else { t.text_dim }));
-    job.append(&" ".repeat(width.saturating_sub(cells(name)) + 2), 0.0, format(mono(13.0), t.text));
-    job.append(value, 0.0, format(mono(12.5), if read { t.text } else { t.text_dim }));
-    if let Some(place) = place {
-        job.append("  ", 0.0, format(theme::ui_font(11.5), t.text_dim));
-        job.append(place, 0.0, format(theme::ui_font(11.5), t.text_dim));
-    }
-    ui.selectable_label(current, job)
+/// A row of the list: where the variable is (its folder, or this file), its name, its value as
+/// shown, whether the request reads it, and which folder's variable it is (`None`: the file's).
+struct Line<'a> {
+    place: &'a str,
+    name: &'a str,
+    value: String,
+    read: bool,
+    at: Option<(u64, usize)>,
 }
 
-/// The variables to switch the `{{…}}` clicked (`menu`) to, each with its value: the folders'
-/// (`scope`; of a name, the one read in full colour) and the file's own (`own`). One of another
-/// name is written in the `{{…}}`'s place; a folder's not read is read from now on (the others of
-/// its name kept unread), so of one name too it switches. A choice, Esc or a click elsewhere
-/// closes it.
+/// Which variables the list offers: all, or those where the variable clicked is read from (the
+/// file's own, or one folder's).
+#[derive(Clone, Copy, PartialEq)]
+enum Home {
+    All,
+    File,
+    Folder(u64),
+}
+
+/// A variable in the list: where it is, its name (each filled out to its column's width in cells,
+/// so the names and values line up) and its value; dim when the request doesn't read it, selected
+/// when it is the one clicked (`current`), lit when the arrow keys are on it (`lit`).
+fn choice_row(ui: &mut Ui, line: &Line, (current, lit): (bool, bool), (t, (place_w, name_w)): (&Tokens, (usize, usize))) -> egui::Response {
+    let format = |font_id: FontId, color: egui::Color32| egui::TextFormat { font_id, color, ..Default::default() };
+    let pad = |s: &str, width: usize| " ".repeat(width.saturating_sub(cells(s)) + 2);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(line.place, 0.0, format(mono(12.0), t.text_dim));
+    job.append(&pad(line.place, place_w), 0.0, format(mono(12.0), t.text_dim));
+    job.append(line.name, 0.0, format(mono(13.0), if line.read { t.accent_text } else { t.text_dim }));
+    job.append(&pad(line.name, name_w), 0.0, format(mono(13.0), t.text));
+    job.append(&line.value, 0.0, format(mono(12.5), if line.read { t.text } else { t.text_dim }));
+    let row = ui.selectable_label(current, job);
+    if lit { row.highlight() } else { row }
+}
+
+/// The variables to put in for the `{{…}}` asked about (`menu`), each with its folder and value:
+/// for one clicked, those where it is read from (its folder's, or the file's own); for one typed,
+/// every one whose name holds what is typed. One of another name is written in its place; a
+/// folder's not read is read from now on (the others of its name kept unread), so of one name too
+/// it switches. Opened on the variable clicked; the arrow keys move along, Enter or Tab chooses;
+/// a choice, Esc or a click elsewhere closes it.
 fn choice_menu(
     ui: &Ui,
     uid: u64,
@@ -998,9 +1120,31 @@ fn choice_menu(
     menu: &mut Option<VarClick>,
     acts: &mut Vec<Act>,
 ) {
-    let Some(click) = menu.clone() else { return };
-    let first = scope.choices.first().map(|c| c.folder);
-    let folders = scope.choices.iter().any(|c| Some(c.folder) != first);
+    let ctx = ui.ctx();
+    let stop_following = || {
+        ctx.data_mut(|d| d.remove_temp::<VarFollow>(egui::Id::unique(VAR_FOLLOW)));
+    };
+    let Some(mut click) = menu.take() else {
+        stop_following();
+        return;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    // Typed: the list follows what is typed of the variable, and goes once the caret leaves it (or
+    // its field no longer shows).
+    if let Some(opener) = click.typing
+        && click.opened != frame
+    {
+        let followed = ctx.data_mut(|d| d.remove_temp::<VarFollowed>(egui::Id::unique(VAR_FOLLOWED))).filter(|f| f.field == click.field);
+        let Some((range, text)) = followed.and_then(|f| f.got) else {
+            stop_following();
+            return;
+        };
+        let name = text.get(opener..).unwrap_or_default().trim().to_string();
+        if name != click.name {
+            (click.lit, click.scroll, click.center) = (Some(0), 1, false);
+        }
+        (click.range, click.text, click.name) = (range, text, name);
+    }
     // The file's own, the last of a name (the request's) over the others and the folders'.
     let mut file: Vec<(&str, &str)> = Vec::new();
     for (k, v) in own {
@@ -1009,69 +1153,133 @@ fn choice_menu(
             None => file.push((k, v)),
         }
     }
-    let width = scope.choices.iter().map(|c| cells(&c.name)).chain(file.iter().map(|(n, _)| cells(n))).max().unwrap_or(0);
-    let mut picked: Option<(String, Option<(u64, usize)>)> = None;
+    let in_file = |name: &str| file.iter().any(|(n, _)| *n == name);
+    let home = if click.typing.is_some() || click.name.is_empty() {
+        Home::All
+    } else if in_file(&click.name) {
+        Home::File
+    } else {
+        scope.choices.iter().find(|c| c.read && c.name == click.name).map_or(Home::All, |c| Home::Folder(c.folder))
+    };
+    let needle = click.typing.map(|_| click.name.to_lowercase());
+    let fits = |name: &str| needle.as_deref().is_none_or(|n| name.to_lowercase().contains(n));
+    let this_file = lang.tr("this file");
+    let mut lines: Vec<Line> = Vec::new();
+    for c in scope.choices.iter().filter(|c| (home == Home::All || home == Home::Folder(c.folder)) && fits(&c.name)) {
+        let value = value_text(&c.value, c.secret, lang);
+        lines.push(Line { place: &c.folder_name, name: &c.name, value, read: c.read && !in_file(&c.name), at: Some((c.folder, c.index)) });
+    }
+    if matches!(home, Home::All | Home::File) {
+        for (name, value) in file.iter().filter(|(n, _)| fits(n)) {
+            lines.push(Line { place: this_file, name, value: value_text(value, false, lang), read: true, at: None });
+        }
+    }
+    let current = |l: &Line| click.typing.is_none() && l.read && l.name == click.name;
+    if click.opened == frame {
+        // Opened on the variable clicked (typed: on the first), brought into view.
+        click.lit = if click.typing.is_some() { (!lines.is_empty()).then_some(0) } else { lines.iter().position(current) };
+        (click.scroll, click.center) = (3, true);
+    }
+    if click.step != 0
+        && let Some(last) = lines.len().checked_sub(1)
+    {
+        click.lit = Some(match (click.lit, click.step > 0) {
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1),
+            (None, true) => 0,
+            (None, false) => last,
+        });
+        (click.scroll, click.center) = (1, false);
+    }
+    click.lit = click.lit.filter(|i| *i < lines.len()).or_else(|| click.lit.and(lines.len().checked_sub(1)));
+    let mut picked = click.enter.then_some(click.lit).flatten();
+    let place_w = lines.iter().map(|l| cells(l.place)).max().unwrap_or(0);
+    let name_w = lines.iter().map(|l| cells(l.name)).max().unwrap_or(0);
+    let none_yet = scope.choices.is_empty() && file.is_empty();
     let mut done = false;
     let shown = egui::Area::new(egui::Id::unique(("monun.api.var_menu", uid)))
         .order(egui::Order::Foreground)
-        .fixed_pos(click.at + vec2(0.0, 12.0))
+        .fixed_pos(click.at)
         .constrain(true)
-        .show(ui.ctx(), |ui| {
+        .show(ctx, |ui| {
             egui::Frame::menu(ui.style()).show(ui, |ui| {
-                ui.set_max_width(680.0);
-                let head = lang.tr("Switch {var} to").replace("{var}", &format!("{{{{{}}}}}", click.name));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let head = if click.typing.is_some() || click.name.is_empty() {
+                    lang.tr("Variable to put in").to_string()
+                } else {
+                    lang.tr("Switch {var} to").replace("{var}", &format!("{{{{{}}}}}", click.name))
+                };
                 ui.label(RichText::new(head).font(theme::ui_font(12.0)).color(t.text_dim));
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for c in &scope.choices {
-                        let read = c.read && !file.iter().any(|(n, _)| *n == c.name);
-                        let value = value_text(&c.value, c.secret, lang);
-                        let place = folders.then_some(c.folder_name.as_str());
-                        if choice_row(ui, (&c.name, &value, place), (read && c.name == click.name, read), (t, width)).clicked() {
-                            picked = Some((c.name.clone(), Some((c.folder, c.index))));
+                let mut list = egui::ScrollArea::vertical().id_salt(("monun.api.var_list", uid)).max_height(360.0);
+                if click.opened == frame {
+                    list = list.vertical_scroll_offset(0.0);
+                }
+                list.show(ui, |ui| {
+                    for (i, line) in lines.iter().enumerate() {
+                        let lit = click.lit == Some(i);
+                        let row = choice_row(ui, line, (current(line), lit), (t, (place_w, name_w)));
+                        if lit && click.scroll > 0 {
+                            row.scroll_to_me(click.center.then_some(Align::Center));
+                        }
+                        if row.clicked() {
+                            picked = Some(i);
                         }
                     }
-                    for (name, value) in &file {
-                        let value = value_text(value, false, lang);
-                        if choice_row(ui, (name, &value, Some(lang.tr("this file"))), (*name == click.name, true), (t, width)).clicked() {
-                            picked = Some((name.to_string(), None));
-                        }
-                    }
-                    if scope.choices.is_empty() && file.is_empty() {
-                        ui.label(RichText::new(lang.tr("No variables yet: add them in Folder Settings.")).color(t.text_dim));
+                    if lines.is_empty() {
+                        let note = if none_yet { lang.tr("No variables yet: add them in Folder Settings.") } else { lang.tr("No variable matches.") };
+                        ui.label(RichText::new(note).color(t.text_dim));
                     }
                 });
-                if let Some((group, id, _)) = &scope.folder {
-                    ui.separator();
-                    if ui.button(lang.tr("Folder Settings…")).clicked() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if let Some((group, id, _)) = &scope.folder
+                        && ui.button(lang.tr("Folder Settings…")).clicked()
+                    {
                         acts.push(Act::Settings(group.clone(), *id));
                         done = true;
                     }
-                }
+                    let keys = lang.tr("↑↓ to move · Enter to choose · Esc to close");
+                    ui.label(RichText::new(keys).font(theme::ui_font(11.5)).color(t.text_dim));
+                });
             });
         });
-    if let Some((name, place)) = picked {
+    click.scroll = click.scroll.saturating_sub(1);
+    if click.scroll > 0 {
+        ctx.request_repaint();
+    }
+    (click.rows, click.step, click.enter) = (lines.len(), 0, false);
+    if let Some(line) = picked.and_then(|i| lines.get(i)) {
         done = true;
-        if name != click.name {
-            // The `{{…}}` clicked names it now: its field takes the switch as it is drawn.
-            let with = format!("{{{{{name}}}}}");
-            let swap =
-                VarSwap { field: click.field, range: click.range.clone(), text: click.text.clone(), with, frame: ui.ctx().cumulative_frame_nr() };
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(VAR_SWAP), swap));
-            ui.ctx().request_repaint();
+        if click.typing.is_some() || line.name != click.name {
+            // It goes in for the `{{…}}` (or what is typed of it): its field takes it as it is drawn.
+            let with = format!("{{{{{}}}}}", line.name);
+            let swap = VarSwap { field: click.field, range: click.range.clone(), text: click.text.clone(), with, frame };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(VAR_SWAP), swap));
+            ctx.request_repaint();
         }
         // A folder's variable not read: read from now on, the others of its name not.
-        if let Some((folder, index)) = place
+        if let Some((folder, index)) = line.at
             && scope.choices.iter().any(|c| c.folder == folder && c.index == index && !c.read)
         {
-            let each = scope.choices.iter().filter(|c| c.name == name).map(|c| (c.folder, c.index, c.folder == folder && c.index == index)).collect();
-            acts.push(Act::UseVar(name, each));
+            let each =
+                scope.choices.iter().filter(|c| c.name == line.name).map(|c| (c.folder, c.index, c.folder == folder && c.index == index)).collect();
+            acts.push(Act::UseVar(line.name.to_string(), each));
         }
     }
     let elsewhere = ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !shown.response.rect.contains(p)));
-    let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let esc = click.esc || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if done || esc || elsewhere {
-        *menu = None;
+        stop_following();
+        return;
     }
+    match click.typing {
+        Some(opener) => {
+            let follow = VarFollow { field: click.field, start: click.range.start, opener };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(VAR_FOLLOW), follow));
+        }
+        None => stop_following(),
+    }
+    *menu = Some(click);
 }
 
 /// Paints the `{{…}}` of `job` as variables, as Postman marks them: in the accent colour on its
@@ -1151,12 +1359,12 @@ pub(super) fn pairs_table(
             ui.horizontal(|ui| {
                 let mut marked = var_layouter(mono(13.0), (missing, t));
                 let name = egui::TextEdit::singleline(k).font(mono(13.0)).desired_width(name_w).layouter(&mut marked);
-                let name = ui.add(name).accessible_name(lang.tr("Name"));
-                changed |= var_field(ui, &name, k) | name.changed();
+                let name = show_named(ui, name, lang.tr("Name"));
+                changed |= var_field(ui, &name, k) | name.response.response.changed();
                 let mut marked = var_layouter(mono(13.0), (missing, t));
                 let value = egui::TextEdit::singleline(v).font(mono(13.0)).desired_width(value_w).layouter(&mut marked);
-                let value = ui.add(value).accessible_name(lang.tr("Value"));
-                changed |= var_field(ui, &value, v) | value.changed();
+                let value = show_named(ui, value, lang.tr("Value"));
+                changed |= var_field(ui, &value, v) | value.response.response.changed();
                 if crate::widgets::icon_button(ui, Icon::Close, t.text_dim, lang.tr("Remove"), vec2(22.0, 22.0)).clicked() {
                     remove = Some(i);
                 }
@@ -1740,6 +1948,28 @@ mod tests {
         assert_eq!(value_text("a\r\nb", false, crate::i18n::Language::En), "a  b");
         assert_eq!(value_text(&"x".repeat(70), false, crate::i18n::Language::En).chars().count(), 65, "cut short");
         assert_eq!(value_text("token", true, crate::i18n::Language::En), "••••••••");
+    }
+
+    #[test]
+    fn what_is_typed_of_a_variable_runs_from_its_braces_to_the_caret() {
+        let text = "GET {{주문_K}}/x {{ab";
+        let open = text.rfind("{{").unwrap();
+        assert_eq!(typed_at(text, open, 2, text.len()), Some((open..text.len(), "{{ab".to_string())));
+        assert_eq!(typed_at(text, open, 2, open + 2), Some((open..open + 2, "{{".to_string())), "nothing typed after it yet");
+        assert_eq!(typed_at(text, open, 2, open + 1), None, "the caret before it");
+        assert_eq!(typed_at(text, 4, 2, 4 + "{{주문_K}}".len()), None, "closed");
+        assert_eq!(
+            typed_at(
+                "a {{b
+c", 2, 2, 8
+            ),
+            None,
+            "another line"
+        );
+        // None typed: from the caret, a name without spaces.
+        assert_eq!(typed_at("x ab", 2, 0, 4), Some((2..4, "ab".to_string())));
+        assert_eq!(typed_at("x a b", 2, 0, 5), None);
+        assert_eq!(typed_at("x", 1, 2, 0), None, "the caret before the start");
     }
 
     #[test]

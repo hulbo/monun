@@ -401,7 +401,7 @@ fn variables_of_one_name_are_kept_and_the_first_is_read() {
 }
 
 #[test]
-fn a_click_on_a_variable_lists_every_variable_and_switches_it() {
+fn a_click_on_a_variable_lists_its_folders_variables_and_switches_it() {
     let path = file(
         "var-pick",
         "pick.http",
@@ -434,25 +434,127 @@ fn a_click_on_a_variable_lists_every_variable_and_switches_it() {
         }
         h.run_steps(2);
     };
-    // Every variable listed, with its value.
+    // Every variable of its folder listed, after the folder's name and with its value.
     click(&mut h);
     assert!(h.query_by_label("Switch {{ORDER_URL}} to").is_some(), "the list");
     for (name, value, _) in vars {
-        assert!(h.query_by_label(&format!("{name}  {value}")).is_some(), "{name} {value}");
+        assert!(h.query_by_label(&format!("API  {name}  {value}")).is_some(), "{name} {value}");
     }
     // Another chosen: the request names it in its place, and reads it.
-    h.get_by_label("OTHER_URL  http://b.test/2").click();
+    h.get_by_label("API  OTHER_URL  http://b.test/2").click();
     h.run_steps(3);
     assert!(draft(&h).contains("GET {{OTHER_URL}}"), "{}", draft(&h));
     assert!(h.query_by_label("→ http://b.test/2").is_some());
     assert!(h.query_by_label("Switch {{ORDER_URL}} to").is_none(), "closed");
     // Of one name, the one not read chosen: read from now on.
     click(&mut h);
-    h.get_by_label("OTHER_URL  http://c.test/3").click();
+    h.get_by_label("API  OTHER_URL  http://c.test/3").click();
     h.run_steps(3);
     assert!(h.query_by_label("→ http://c.test/3").is_some());
     let read: Vec<bool> = h.state().ui.groups.iter().find(|g| g.name == group).unwrap().folder(id).unwrap().vars.iter().map(|v| !v.off).collect();
     assert_eq!(read, [true, false, true]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Presses `key` with `modifiers`, and lets the app take it.
+fn press(h: &mut H, key: egui::Key, modifiers: egui::Modifiers) {
+    h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+    h.step();
+    h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+    h.run_steps(2);
+}
+
+/// Clicks the address `dx` from its left.
+fn click_address(h: &mut H, dx: f32) {
+    let address = h.get_by_label("Address").rect();
+    let at = egui::pos2(address.left() + dx, address.center().y);
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.run_steps(2);
+}
+
+/// `path` in the folder Pay (URL_LOCAL, URL_DEV) of the folder API (TOKEN_A, TOKEN_B).
+fn in_nested_folders(app: &mut SheetApp, path: &str) {
+    let group = groups::current(app);
+    let g = app.ui.groups.iter_mut().find(|g| g.name == group).unwrap();
+    let setting = |n: &str, v: &str| Setting { name: n.to_string(), value: v.to_string(), ..Setting::default() };
+    let outer = g.add_folder("API", None);
+    let inner = g.add_folder("Pay", Some(outer));
+    for f in g.folders.iter_mut() {
+        if f.id == outer {
+            f.vars = vec![setting("TOKEN_A", "ta"), setting("TOKEN_B", "tb")];
+        } else if f.id == inner {
+            f.vars = vec![setting("URL_LOCAL", "http://l.test"), setting("URL_DEV", "http://d.test")];
+        }
+    }
+    g.place(path, Some(inner));
+}
+
+#[test]
+fn a_variable_switches_within_its_folder_and_ctrl_space_puts_one_in() {
+    let path = file(
+        "var-home",
+        "home.http",
+        "GET {{URL_LOCAL}}/x
+",
+    );
+    let mut h = harness(&path, |app| in_nested_folders(app, &path));
+    assert!(h.query_by_label("→ http://l.test/x").is_some());
+    // A click on {{URL_LOCAL}}: the variables of Pay, where it is read from, and none of API's.
+    click_address(&mut h, 34.0);
+    assert!(h.query_by_label("Switch {{URL_LOCAL}} to").is_some(), "the list");
+    assert!(h.query_by_label("Pay  URL_LOCAL  http://l.test").is_some());
+    assert!(h.query_by_label("Pay  URL_DEV    http://d.test").is_some(), "the values lined up");
+    assert!(h.query_by_label_contains("TOKEN_A").is_none(), "another folder's not offered");
+    // Opened on URL_LOCAL: Down then Enter chooses the one under it.
+    press(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_steps(2);
+    assert!(draft(&h).contains("GET {{URL_DEV}}/x"), "{}", draft(&h));
+    assert!(h.query_by_label("Switch {{URL_LOCAL}} to").is_none(), "closed");
+    // `{{` typed at the end, then Ctrl+Space: every variable; what is typed after narrows them.
+    let end = h.get_by_label("Address").rect().width() - 20.0;
+    click_address(&mut h, end);
+    h.input_mut().events.push(egui::Event::Text("/{{tok".to_string()));
+    h.run_steps(2);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+    press(&mut h, egui::Key::Space, ctrl);
+    assert!(h.query_by_label("Variable to put in").is_some(), "the list");
+    assert!(h.query_by_label("API  TOKEN_A  ta").is_some() && h.query_by_label("API  TOKEN_B  tb").is_some());
+    assert!(h.query_by_label_contains("URL_DEV").is_none(), "only names holding what is typed");
+    h.input_mut().events.push(egui::Event::Text("en_b".to_string()));
+    h.run_steps(2);
+    assert!(h.query_by_label("API  TOKEN_A  ta").is_none(), "narrowed as it is typed");
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_steps(2);
+    assert!(draft(&h).contains("GET {{URL_DEV}}/x/{{TOKEN_B}}"), "{}", draft(&h));
+    assert!(h.query_by_label("→ http://d.test/x/tb").is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_empty_variable_clicked_lists_every_folders_variables() {
+    let path = file(
+        "var-empty",
+        "empty.http",
+        "GET {{}}/x
+",
+    );
+    let mut h = harness(&path, |app| in_nested_folders(app, &path));
+    click_address(&mut h, 20.0);
+    assert!(h.query_by_label("Variable to put in").is_some(), "the list");
+    assert!(h.query_by_label("API  TOKEN_A    ta").is_some() && h.query_by_label("Pay  URL_LOCAL  http://l.test").is_some());
+    h.get_by_label("Pay  URL_LOCAL  http://l.test").click();
+    h.run_steps(3);
+    assert!(draft(&h).contains("GET {{URL_LOCAL}}/x"), "{}", draft(&h));
     let _ = std::fs::remove_file(&path);
 }
 
