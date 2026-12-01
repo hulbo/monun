@@ -165,3 +165,45 @@ fn a_word_or_hangul_copy_to_read_is_never_written() {
     }
     assert!(!out.exists(), "nothing written");
 }
+
+#[test]
+fn back_closes_the_list_shown_over_the_files_before_going_back_a_file() {
+    let mut app = crate::common::app(Session::new());
+    app.use_file_tabs();
+    app.github = Some(State::new(Settings::default(), std::env::temp_dir().join("monun-github-back")));
+    let mut h = crate::common::builder().with_size(egui::vec2(420.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    let title = |h: &H| h.state().session.active().map(|d| d.display_title()).unwrap_or_default();
+    let browsing = |h: &H| h.state().github.as_ref().is_some_and(|g| g.browsing);
+    let mut titles = Vec::new();
+    for _ in 0..2 {
+        h.state_mut().run("file.new", json!({"document": true})).unwrap();
+        h.run_steps(2);
+        titles.push(title(&h));
+    }
+    // A phone's back (the key Android sends for its gesture, and for a mouse's Back button).
+    let back = |h: &mut H| {
+        for pressed in [true, false] {
+            let key = egui::Key::BrowserBack;
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(3);
+    };
+    h.get_by_label("Repository files").click();
+    h.run_steps(3);
+    assert!(browsing(&h));
+    // The list closes, the file stays.
+    back(&mut h);
+    assert!(!browsing(&h));
+    assert_eq!(title(&h), titles[1]);
+    assert!(h.query_by_label("Repository files").is_some(), "the file again");
+    // Then back goes to the file before.
+    back(&mut h);
+    assert_eq!(title(&h), titles[0]);
+}

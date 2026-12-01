@@ -375,6 +375,19 @@ fn open_copy(app: &mut SheetApp, path: &str, bytes: &[u8]) {
     }
 }
 
+/// Back, pressed while the files are listed over the open files: the list closes, as a phone's
+/// back closes what was opened over the page. Whether it did.
+pub(crate) fn back_to_files(app: &mut SheetApp) -> bool {
+    let files_open = app.session.active().is_some();
+    match app.github.as_mut() {
+        Some(st) if st.browsing && files_open => {
+            st.browsing = false;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The icon of a file called `name`: a workbook's (CSV too), or its kind of document's.
 fn file_icon(name: &str) -> Icon {
     use monun_engine::io::FileKind;

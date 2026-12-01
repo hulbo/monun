@@ -96,7 +96,8 @@ pwsh C:\Project\monun\scripts\android.ps1
    - Permissions › Repository permissions › **Contents: Read-only** (Metadata 읽기는 자동)
    - 만료일을 정해 둡니다. 만료되면 새로 만들어 앱의 설정(⚙)에서 바꿉니다.
 3. 토큰은 폰의 앱 전용 저장소(`github.json`)에만 남고, 저장소에는 아무것도 쓰지 않습니다.
-4. 파일을 여럿 열었으면 폰의 뒤로 제스처(뒤로 버튼)로 좀 전에 보던 파일로 돌아갑니다.
+4. 파일을 여럿 열었으면 폰의 뒤로 제스처(뒤로 버튼)로 좀 전에 보던 파일로 돌아갑니다. 파일 목록을 열어
+   두었으면 먼저 목록이 닫히고 보던 파일이 나옵니다.
 
 ## 6. 덱스(DeX) 모드
 

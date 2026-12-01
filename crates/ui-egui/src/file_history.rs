@@ -2,7 +2,8 @@
 //! and Forward buttons bring the file that was in front before (or after) to the front again, so a
 //! document read a moment ago is a click away without the group panel. A keyboard's Back and
 //! Forward keys do the same, and so do a mouse's buttons on Android, which sends them as those
-//! keys (as it does a phone's back gesture). A web page goes back
+//! keys (as it does a phone's back gesture). Back closes a repository's list shown over the files
+//! first ([`crate::github::back_to_files`]). A web page goes back
 //! through its own pages first and passes the button on once it has none left that way
 //! ([`crate::web_view::State::file_steps`]); so does a button pressed on its tab's tool bar
 //! ([`crate::web_view::Order::Step`]).
@@ -68,6 +69,9 @@ pub(crate) fn input(app: &mut SheetApp, ctx: &egui::Context) {
         }
     }
     for back in steps {
+        if back && crate::github::back_to_files(app) {
+            continue;
+        }
         step(app, back);
     }
 }
