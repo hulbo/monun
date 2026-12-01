@@ -58,3 +58,34 @@ fn right_clicking_the_status_bar_text_opens_the_menu() {
         assert!(h.query_by_label("Numerical Count").is_some(), "a right-click on {text:?} opens the statistics menu");
     }
 }
+
+#[test]
+fn a_filter_applied_shows_how_many_records_show() {
+    let mut session = Session::new();
+    session.new_workbook();
+    let rows = [("Kind", "Name"), ("a", "one"), ("b", "two"), ("a", "three"), ("c", "four")];
+    for (i, (kind, name)) in rows.iter().enumerate() {
+        session.execute("cell.set", json!({"cell": format!("A{}", i + 1), "input": kind})).unwrap();
+        session.execute("cell.set", json!({"cell": format!("B{}", i + 1), "input": name})).unwrap();
+    }
+    session.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
+    let mut h = crate::common::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        crate::common::app(session),
+    );
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("records found").is_none(), "dropdowns alone filter nothing");
+    h.state_mut().run("data.filterBy", json!({"column": "A", "values": ["a"]})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("2 of 4 records found").is_some(), "the records the filter shows of those it has");
+    // It stays while the filter does, wherever the selection goes.
+    h.state_mut().run("selection.set", json!({"range": "D9"})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("2 of 4 records found").is_some());
+    h.state_mut().run("data.clearFilter", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("records found").is_none(), "gone with the criteria");
+}

@@ -498,6 +498,14 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                 text(ui, egui::RichText::new(app.ui.language.tr(mode)).font(theme::ui_font(12.5)).color(t.text_dim));
                 crate::macro_ui::status(app, ui);
                 if let Some(d) = app.session.active() {
+                    // While a filter is applied, how many of its records show: Excel says so only as
+                    // the filter is applied, this keeps it in view.
+                    if let Some((shown, total)) = d.wb.active().and_then(|s| s.filter_records(d.selection.active)) {
+                        ui.add_space(12.0);
+                        let found = app.ui.language.tr("{shown} of {total} records found");
+                        let found = found.replace("{shown}", &shown.to_string()).replace("{total}", &total.to_string());
+                        text(ui, egui::RichText::new(found).font(theme::ui_font(12.5)).color(t.text));
+                    }
                     if d.wb.vba_project.is_some() {
                         ui.add_space(12.0);
                         text(

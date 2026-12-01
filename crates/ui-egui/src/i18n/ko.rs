@@ -275,6 +275,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Table Design" => "표 디자인",
         "Chart Design" => "차트 디자인",
         "Ready" => "준비",
+        "{shown} of {total} records found" => "{total}개 중 {shown}개의 레코드가 있습니다.",
         "Enter" => "입력",
         "Edit" => "편집",
         "Point" => "가리키기",

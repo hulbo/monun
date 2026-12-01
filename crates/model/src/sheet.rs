@@ -408,6 +408,23 @@ impl Sheet {
             self.autofilter.as_ref().is_some_and(|af| !af.criteria.is_empty() && row > af.range.start.row && row <= af.range.end.row);
         in_sheet_filter || self.tables.iter().any(|t| !t.filter.is_empty() && t.data_range().is_some_and(|r| row >= r.start.row && row <= r.end.row))
     }
+    /// The records of the filter applied on the sheet, as Excel's status bar counts them ("15 of
+    /// 100 records found"): how many of its data rows show, and how many it has. The sheet
+    /// AutoFilter's while it has criteria, else a filtered table's (the one `at` is in first).
+    pub fn filter_records(&self, at: CellRef) -> Option<(u32, u32)> {
+        let (from, to) = match self.autofilter.as_ref().filter(|af| !af.criteria.is_empty()) {
+            Some(af) => (af.range.start.row.checked_add(1)?, af.range.end.row),
+            None => {
+                let filtered = || self.tables.iter().filter(|t| !t.filter.is_empty());
+                let t = filtered().find(|t| t.range.contains(at)).or_else(|| filtered().next())?;
+                let r = t.data_range()?;
+                (r.start.row, r.end.row)
+            }
+        };
+        let total = to.checked_sub(from)?.checked_add(1)?;
+        let hidden = self.rows.range(from..=to).filter(|(_, info)| info.hidden).count();
+        Some((total.saturating_sub(u32::try_from(hidden).unwrap_or(u32::MAX)), total))
+    }
     pub fn is_col_hidden(&self, col: u32) -> bool {
         self.cols.get(&col).is_some_and(|r| r.hidden)
     }
@@ -551,6 +568,26 @@ fn line_at(pos: f64, default: f64, custom: &BTreeMap<u32, LineInfo>, max: u32) -
 mod tests {
     use super::*;
     use crate::cell::Formula;
+
+    #[test]
+    fn a_filter_counts_the_records_it_shows_of_those_it_has() {
+        use crate::features::{AutoFilter, FilterCriterion};
+        let mut s = Sheet::new("S");
+        let range = RangeRef::new(CellRef::new(0, 0), CellRef::new(10, 2));
+        let hide = |s: &mut Sheet, r: u32| {
+            s.rows.insert(r, LineInfo { hidden: true, ..Default::default() });
+        };
+        // Dropdowns without a criterion: nothing filtered.
+        s.autofilter = Some(AutoFilter { range, criteria: Vec::new() });
+        assert_eq!(s.filter_records(CellRef::new(0, 0)), None);
+        // Ten records under the header, three hidden: 7 of 10.
+        s.autofilter = Some(AutoFilter { range, criteria: vec![(1, FilterCriterion::Values { values: vec!["a".into()], blanks: false })] });
+        for r in [2, 5, 10] {
+            hide(&mut s, r);
+        }
+        hide(&mut s, 20);
+        assert_eq!(s.filter_records(CellRef::new(0, 0)), Some((7, 10)), "a row hidden outside it isn't counted");
+    }
 
     #[test]
     fn line_index_matches_linear() {
