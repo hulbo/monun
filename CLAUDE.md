@@ -63,11 +63,11 @@ with `cargo apk`; see `docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on
   labels in `lang.tr(...)`.
 - App icon: `assets/app-icon/monun.svg` is the source; the PNG, `.ico` and `.icns` files are
   rendered from it (see `assets/app-icon/README.md`).
-- PDF tabs: `crates/ui-egui/src/pdf_view/` (feature `pdf`, desktop only), drawn by `pdfcraft-render`
+- PDF tabs: `crates/ui-egui/src/pdf_view/` (feature `pdf`, desktop and the Android app), drawn by `pdfcraft-render`
   from a pinned PdfCraft commit; its patched hayro and vello crates are patched in from the same
   commit in the root `Cargo.toml`. Bump all of them together. The engine knows a PDF only as an
   empty read-only document tab (`TextKind::Pdf`, `docs::pdf_workbook`).
-- Word tabs: `crates/ui-egui/src/word_view/` (feature `word`, desktop only). The document lives in a
+- Word tabs: `crates/ui-egui/src/word_view/` (feature `word`, desktop and the Android app). The document lives in a
   WordCraft `Session` (`wordcraft-engine`, `-render`, `-pdf` from a pinned WordCraft commit; its
   Krilla patch is copied into the root `Cargo.toml`). The engine knows only an empty tab
   (`TextKind::Word`, `docs::word_workbook`) and refuses edits, saves, exports and prints of it.
@@ -110,7 +110,7 @@ with `cargo apk`; see `docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on
   (feature `slides`, desktop) writes the page on a thread into `%TEMP%\monun-slides\<pid>-<uid>` and
   `web_view` shows it as a web tab's page (rewritten when the file changes; the folder goes when
   the tab closes and in `slides_view::clean_up` at exit). Charts are a box with their title.
-- 한글 tabs: `crates/ui-egui/src/hwp_view/` (feature `hwp`, desktop only). The document lives on a thread of
+- 한글 tabs: `crates/ui-egui/src/hwp_view/` (feature `hwp`, desktop and the Android app). The document lives on a thread of
   its own (`thread.rs`) in rhwp's `HwpDocument` (crates.io `rhwp = "=0.9.0"`, no default features but
   `wasm-api`, whose facade holds some caret queries the core keeps crate-private; its error path panics
   outside a browser, so every call is guarded). The tab talks to it by `proto::Req`/`Reply` and never

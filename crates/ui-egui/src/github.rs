@@ -41,6 +41,10 @@ pub struct Settings {
     /// The branch (or tag) read; `main` when empty.
     pub branch: String,
     pub token: String,
+    /// Another API than github.com's: a GitHub Enterprise Server's (`https://host/api/v3`), or a
+    /// server on a PC to try the app with. Set in the settings' file only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api: String,
 }
 
 impl Settings {
@@ -128,12 +132,16 @@ pub struct State {
 impl State {
     /// The browser of the repository `settings` name, its copies in `cache`.
     pub fn new(settings: Settings, cache: PathBuf) -> State {
+        let api = match settings.api.trim() {
+            "" => API.to_string(),
+            other => other.to_string(),
+        };
         State {
             editing: !settings.ready(),
             draft: settings.clone(),
             settings,
             cache,
-            api: API.to_string(),
+            api,
             browsing: false,
             changed: false,
             tree: None,
@@ -617,7 +625,7 @@ mod tests {
     use super::*;
 
     fn settings() -> Settings {
-        Settings { owner: "someone".into(), repo: "notes".into(), branch: String::new(), token: "t".into() }
+        Settings { owner: "someone".into(), repo: "notes".into(), token: "t".into(), ..Settings::default() }
     }
 
     #[test]

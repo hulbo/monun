@@ -110,10 +110,23 @@ fn font_set() -> &'static Mutex<FontSet> {
     FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         db.load_system_fonts();
-        // What a family nobody has falls back to, as Korean Windows has them.
-        db.set_serif_family("Batang");
-        db.set_sans_serif_family("Malgun Gothic");
-        db.set_monospace_family("GulimChe");
+        if cfg!(target_os = "android") {
+            // fontdb finds none of Android's fonts: its Korean faces (rhwp's lists name Noto CJK KR
+            // after the Windows ones) and what the rest falls back to, read by name.
+            for file in ["NotoSerifCJK-Regular.ttc", "NotoSansCJK-Regular.ttc", "NotoSerif-Regular.ttf", "Roboto-Regular.ttf", "DroidSansMono.ttf"] {
+                if let Err(e) = db.load_font_file(format!("/system/fonts/{file}")) {
+                    log::info!("한글 document: no {file}: {e}");
+                }
+            }
+            db.set_serif_family("Noto Serif CJK KR");
+            db.set_sans_serif_family("Noto Sans CJK KR");
+            db.set_monospace_family("Droid Sans Mono");
+        } else {
+            // What a family nobody has falls back to, as Korean Windows has them.
+            db.set_serif_family("Batang");
+            db.set_sans_serif_family("Malgun Gothic");
+            db.set_monospace_family("GulimChe");
+        }
         Mutex::new(FontSet { db: Arc::new(db), held: std::collections::HashSet::new() })
     })
 }

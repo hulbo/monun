@@ -319,6 +319,24 @@ pub(crate) fn recovery_bytes(state: &State, uid: u64) -> Option<Vec<u8>> {
     state.adopted.get(&uid).cloned()
 }
 
+/// On Android, where WordCraft looks for no fonts: the system's Noto Sans CJK, its faces named as
+/// WordCraft's fallbacks name them (Noto Sans CJK SC, JP, …, each with Hangul), read on a thread.
+fn android_fonts() {
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    let read = std::thread::Builder::new().name("monun-word-fonts".into()).spawn(|| match std::fs::read("/system/fonts/NotoSansCJK-Regular.ttc") {
+        Ok(bytes) => {
+            let faces = wordcraft_fonts::FontDb::global().add_font(bytes);
+            log::info!("Word documents: {faces} faces of Noto Sans CJK");
+        }
+        Err(e) => log::info!("Word documents: no Noto Sans CJK: {e}"),
+    });
+    if let Err(e) = read {
+        log::warn!("Word documents' fonts: {e}");
+    }
+}
+
 /// Every frame, after the window is drawn: forgets the documents closed; stops drawing for those
 /// not shown; mirrors each document's unsaved changes onto its tab (the title, the dot, closing
 /// asks), and says how the PDF exports ended.
@@ -326,7 +344,10 @@ pub(crate) fn tidy(app: &mut SheetApp, ctx: &egui::Context) {
     // The system's fonts are listed off the UI thread from the first frame, so the first Word
     // document opens as fast as the next (listing them took most of a second, once).
     static FONTS: std::sync::Once = std::sync::Once::new();
-    FONTS.call_once(|| wordcraft_fonts::FontDb::global().scan_in_background());
+    FONTS.call_once(|| {
+        wordcraft_fonts::FontDb::global().scan_in_background();
+        android_fonts();
+    });
     if let Some((_, rx)) = &app.word.exports {
         let ended: Vec<Result<String, String>> = rx.try_iter().collect();
         for r in ended {
@@ -829,6 +850,10 @@ pub(crate) fn command(app: &mut SheetApp, id: &str, params: &Json) -> Option<Res
         return None;
     }
     let d = app.session.active().filter(|d| d.is_word())?;
+    // A copy opened to read (a repository's file on a phone) is never written.
+    if d.read_only && !id.starts_with("edit.") {
+        return Some(Err(app.ui.language.tr(monun_engine::docs::COPY_READ_ONLY).to_owned()));
+    }
     let uid = d.uid;
     let own_path = d.path.clone();
     let path = params.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).map(str::to_owned);

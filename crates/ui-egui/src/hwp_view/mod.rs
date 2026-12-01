@@ -821,6 +821,10 @@ pub(crate) fn command(app: &mut SheetApp, id: &str, params: &Json) -> Option<Res
         return None;
     }
     let d = app.session.active().filter(|d| d.is_hwp())?;
+    // A copy opened to read (a repository's file on a phone) is never written.
+    if d.read_only && !id.starts_with("edit.") {
+        return Some(Err(app.ui.language.tr(monun_engine::docs::COPY_READ_ONLY).to_owned()));
+    }
     let uid = d.uid;
     let own_path = d.path.clone();
     let title = d.display_title();

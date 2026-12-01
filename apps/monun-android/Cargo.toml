@@ -28,7 +28,7 @@ todo = "warn"
 [dependencies]
 monun-engine = { workspace = true }
 # A GitHub repository's files to read, in the start page's place.
-monun-ui-egui = { workspace = true, features = ["github"] }
+monun-ui-egui = { workspace = true, features = ["github", "pdf", "word", "hwp"] }
 egui = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }

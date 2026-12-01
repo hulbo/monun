@@ -72,9 +72,10 @@ fn a_repositorys_files_are_listed_and_one_opens_read_only() {
     let cache = std::env::temp_dir().join(format!("monun-github-{}", std::process::id()));
     let mut app = crate::common::app(Session::new());
     app.use_file_tabs();
-    let settings = Settings { owner: "someone".into(), repo: "notes".into(), branch: String::new(), token: "secret-token".into() };
-    let mut st = State::new(settings, cache.clone());
-    st.api = format!("http://127.0.0.1:{port}");
+    // A server of the settings' own (as a GitHub Enterprise Server's would be).
+    let api = format!("http://127.0.0.1:{port}");
+    let settings = Settings { owner: "someone".into(), repo: "notes".into(), token: "secret-token".into(), api, ..Settings::default() };
+    let st = State::new(settings, cache.clone());
     app.github = Some(st);
     let mut h = crate::common::builder().with_size(egui::vec2(420.0, 800.0)).build_ui_state(
         |ui, app: &mut SheetApp| {
@@ -146,4 +147,21 @@ fn a_repository_not_found_says_so_and_the_settings_are_kept_on_connect() {
     assert!(st.changed, "the shell keeps them");
     assert_eq!((st.settings.owner.as_str(), st.settings.repo.as_str(), st.settings.token.as_str()), ("someone", "gone", "t"));
     until(&mut h, "the answer", |h| h.query_by_label_contains("Not found").is_some());
+}
+
+#[test]
+fn a_word_or_hangul_copy_to_read_is_never_written() {
+    let mut app = crate::common::app(Session::new());
+    app.use_file_tabs();
+    let out = std::env::temp_dir().join(format!("monun-github-copy-{}", std::process::id()));
+    for kind in ["word", "hwp"] {
+        app.run("file.new", json!({"document": true, "kind": kind, "prefix": "Document"})).unwrap();
+        app.session.active_mut().unwrap().read_only = true;
+        for id in ["file.save", "file.saveAs", "file.exportPdf", "file.print"] {
+            let r = app.run(id, json!({"path": out.join(format!("x.{kind}")).to_string_lossy()}));
+            assert!(r.as_ref().is_err_and(|e| e.contains("copy opened to read")), "{kind} {id}: {r:?}");
+        }
+        assert!(!app.session.active().unwrap().is_dirty(), "never asked to be saved");
+    }
+    assert!(!out.exists(), "nothing written");
 }
