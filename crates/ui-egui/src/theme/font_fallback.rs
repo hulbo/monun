@@ -79,7 +79,7 @@ pub(super) fn fallback_faces(han: HanOrder) -> Vec<(&'static str, Vec<(String, u
 /// container (`chromeos/notocjk`, #1762), plus local and
 /// flat layouts. Flatpak exposes the same host layouts through read-only font mounts.
 #[cfg(not(target_arch = "wasm32"))]
-const LINUX_CJK_DIRS: [&str; 22] = [
+const LINUX_CJK_DIRS: [&str; 23] = [
     // Flatpak mounts host fonts here without a broad filesystem permission. Keep the same
     // distribution layouts as below; /usr/share/fonts inside the sandbox belongs to the runtime.
     "/run/host/fonts/opentype/noto",
@@ -104,6 +104,8 @@ const LINUX_CJK_DIRS: [&str; 22] = [
     "/usr/local/share/fonts",
     "/usr/local/share/fonts/noto-cjk",
     "/usr/share/fonts/chromeos/notocjk",
+    // Android keeps the region-merged Noto Sans CJK with its system fonts.
+    "/system/fonts",
 ];
 
 /// The Windows fonts folder (`%WINDIR%\Fonts`, or the default install location).

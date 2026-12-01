@@ -43,6 +43,25 @@ NanoGit의 방식과 같습니다(`crates/ui-egui/src/update.rs`).
 - 바탕화면의 '모눈 업데이트' 바로가기는 설치 프로그램이 만듭니다(`monun.exe --update`, 작업 `updateicon`). 묻지 않고 받아 설치합니다. 모눈이 이미 켜져 있으면 single instance가 `update`를 넘겨받아 그 모눈이 업데이트합니다.
 - 서명 대신 HTTPS와 SHA-256으로 확인합니다. 설치 파일과 `latest.json`이 같은 GitHub 릴리스에 있으므로, 저장소 권한을 가진 사람만 바꿀 수 있습니다.
 
+### 안드로이드 (조회용, 만드는 중)
+
+`apps/monun-android`는 같은 모눈을 안드로이드의 NativeActivity에서 eframe(OpenGL ES)으로 띄웁니다. 다른 대상에서는 빈 라이브러리라 작업 공간의 빌드와 테스트에 끼지 않습니다(`default-members`에도 없음).
+
+- 준비물: Android SDK(플랫폼 · build-tools · platform-tools), NDK r27(`sdkmanager "ndk;27.2.12479018"`), JDK 17, `rustup target add aarch64-linux-android x86_64-linux-android`, `cargo install cargo-apk --locked`.
+- 환경 변수: `ANDROID_HOME`(SDK), `ANDROID_NDK_ROOT`(NDK 폴더), `JAVA_HOME`.
+
+```powershell
+cargo apk build -p monun-android --target x86_64-linux-android            # 에뮬레이터용, target\debug\apk\monun.apk
+cargo apk build -p monun-android --target aarch64-linux-android --release  # 폰용, target\release\apk\monun.apk
+adb install -r target\debug\apk\monun.apk
+adb shell am start -n kr.hulbo.monun/android.app.NativeActivity
+adb logcat -s monun                                                          # 앱의 로그
+```
+
+- 서명: 디버그 빌드는 `cargo apk`가 `%USERPROFILE%\.android\debug.keystore`로 서명합니다. 릴리스 빌드는 키를 저장소에 적지 않고 환경 변수로 넘깁니다: `CARGO_APK_RELEASE_KEYSTORE`(키 파일, 혼자 쓰는 동안은 같은 debug.keystore)와 `CARGO_APK_RELEASE_KEYSTORE_PASSWORD`(debug.keystore는 `android`). 폰에 깔린 앱을 덮어 업데이트하려면 같은 키로 서명해야 하므로 그 파일을 지우지 않습니다.
+- 접근성(accesskit)은 eframe이 NativeActivity에서 지원하지 않아 뺐습니다.
+- `android_main`은 안드로이드가 이름으로 찾아 부르므로 `#[unsafe(no_mangle)]`이 필요합니다. 이 크레이트만 `unsafe_code`를 `deny`로 두고 그 속성 하나만 허용합니다.
+
 ## 저장소 구조
 
 Cargo 작업 공간이며, 아래 층이 위 층을 모르도록 나눠져 있습니다(`cargo xtask layers`로 검사).
@@ -60,7 +79,7 @@ engine                            세션 · 문서 · 명령(모든 사용자 �
         ↓
 ui-egui · mcp                     화면(egui), AI 에이전트용 MCP 서버
         ↓
-apps/monun · monun-cli · monun-web   데스크톱 앱, 명령줄 도구, 웹 빌드
+apps/monun · monun-cli · monun-web · monun-android   데스크톱 앱, 명령줄 도구, 웹 빌드, 안드로이드
 ```
 
 | 위치 | 내용 |

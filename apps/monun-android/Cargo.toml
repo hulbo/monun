@@ -1,0 +1,59 @@
+[package]
+name = "monun-android"
+description = "Monun on Android (eframe in a NativeActivity), to read files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Built by `cargo apk build -p monun-android` (see docs/DEVELOPMENT.md); on other targets the
+# library is empty.
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+# The workspace's lints but one: Android starts the app by the exported name `android_main`, which
+# takes `#[unsafe(no_mangle)]`; that one attribute is allowed where it is (`src/lib.rs`). Nothing
+# else in the crate may use unsafe code.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[dependencies]
+monun-engine = { workspace = true }
+monun-ui-egui = { workspace = true }
+egui = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { workspace = true, features = ["default_fonts", "glow", "android-native-activity"] }
+# The fork the workspace patches in; only its Android activity type is named here.
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+# The log in `adb logcat`, tagged `monun`.
+android_logger = { version = "0.14", default-features = false }
+
+[package.metadata.android]
+package = "kr.hulbo.monun"
+apk_name = "monun"
+# A phone (arm64) and the emulator on a PC (x86_64).
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "모눈"
+
+[package.metadata.android.application.activity]
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"

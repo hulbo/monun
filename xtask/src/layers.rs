@@ -44,6 +44,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("monun", Class::Layer(7)),
     ("cli", Class::Layer(7)),
     ("web", Class::Layer(7)),
+    ("android", Class::Layer(7)),
     ("xtask", Class::Exempt),
 ];
 
@@ -303,7 +304,7 @@ mod tests {
 
     #[test]
     fn apps_and_xtask_exempt() {
-        for app in ["monun", "monun-cli", "monun-web", "xtask"] {
+        for app in ["monun", "monun-cli", "monun-web", "monun-android", "xtask"] {
             assert!(check(&[c(app, &[("egui", Normal, false), ("monun-ui-egui", Normal, true)])]).is_empty());
         }
     }

@@ -16,7 +16,8 @@ of the user's clients or work, nor paths, people or systems from the user's docu
 ## Layout
 Cargo workspace, layered (`cargo xtask layers`): `core`/`numfmt` → `formula`/`functions` →
 `model`/`calc`/`xlsx` → `chart` → `engine` → `ui-egui`/`mcp` → `apps/monun` (desktop),
-`apps/monun-cli`, `apps/monun-web`. Nothing below `ui-egui` depends on egui.
+`apps/monun-cli`, `apps/monun-web`, `apps/monun-android` (a read-only viewer in the making, built
+with `cargo apk`; see `docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on egui.
 - Worksheet functions: `crates/functions/src/*.rs` (`f!(...)` rows plus tests).
 - Commands (every user-visible action): `crates/engine/src/cmd/*`; UI-only ones in `crates/ui-egui`.
 - UI: `crates/ui-egui` (ribbon, grid painting in `grid/quadrant.rs` and `grid/cell_paint.rs`,
@@ -117,7 +118,9 @@ Cargo workspace, layered (`cargo xtask layers`): `core`/`numfmt` → `formula`/`
 
 ## Rules
 - Never crash: no `unwrap()`, `expect()`, `panic!`, indexing on input-derived data or `unsafe` in
-  non-test code; errors are `Result`s. Production crate roots deny the panicking lints.
+  non-test code; errors are `Result`s. Production crate roots deny the panicking lints. The one
+  exception is `apps/monun-android`'s `#[unsafe(no_mangle)]` on `android_main` (Android finds the
+  app by that name); that crate denies `unsafe_code` and allows only that attribute.
 - No vendor (Microsoft and others) icons, artwork, fonts, templates or sample files. Font files
   are never committed; the app uses the system's fonts. Every asset file has a row in
   `ATTRIBUTION.md` (`cargo xtask assets`).

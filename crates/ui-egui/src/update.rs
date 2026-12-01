@@ -20,6 +20,7 @@ use crate::SheetApp;
 /// The latest release's description, which the release script uploads with its setup.
 pub const LATEST: &str = "https://github.com/hulbo/monun/releases/latest/download/latest.json";
 /// Where a setup may be downloaded from: this repository's releases, nowhere else.
+#[cfg(any(feature = "api", test))]
 const SETUPS: &str = "https://github.com/hulbo/monun/releases/download/";
 /// The first look, this long after the start (ms), then one every [`EVERY_MS`].
 const FIRST_MS: f64 = 15_000.0;
