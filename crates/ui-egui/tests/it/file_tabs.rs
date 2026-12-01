@@ -707,6 +707,39 @@ fn the_mouse_back_and_forward_buttons_go_between_the_files_that_were_in_front() 
     assert_eq!(front_title(&h), a);
 }
 
+/// Presses and lets go of a key, `held` presses repeated while it is down.
+fn key_press(h: &mut egui_kittest::Harness<'static, SheetApp>, key: egui::Key, held: usize) {
+    let event = |pressed, repeat| egui::Event::Key { key, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.push(event(true, false));
+    for _ in 0..held {
+        h.input_mut().events.push(event(true, true));
+    }
+    h.input_mut().events.push(event(false, false));
+    h.run_steps(3);
+}
+
+#[test]
+fn the_back_and_forward_keys_go_between_the_files_as_the_buttons_do() {
+    // A keyboard's Back and Forward keys, and on Android a mouse's buttons and the back gesture.
+    use egui::Key::{BrowserBack as Back, BrowserForward as Forward};
+    let mut h = harness(Session::new());
+    let mut titles = Vec::new();
+    for _ in 0..3 {
+        h.state_mut().run("file.new", json!({"document": true})).unwrap();
+        h.run_steps(2);
+        titles.push(front_title(&h));
+    }
+    key_press(&mut h, Back, 0);
+    assert_eq!(front_title(&h), titles[1]);
+    // Held down, it steps once.
+    key_press(&mut h, Back, 5);
+    assert_eq!(front_title(&h), titles[0]);
+    key_press(&mut h, Forward, 0);
+    assert_eq!(front_title(&h), titles[1]);
+    key_press(&mut h, Forward, 0);
+    assert_eq!(front_title(&h), titles[2]);
+}
+
 #[test]
 fn a_web_page_with_no_page_left_passes_the_back_button_to_the_files() {
     let mut h = harness(Session::new());

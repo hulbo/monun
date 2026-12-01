@@ -1,6 +1,8 @@
 //! Back and forward between the files in front, as a browser goes between pages: the mouse's Back
 //! and Forward buttons bring the file that was in front before (or after) to the front again, so a
-//! document read a moment ago is a click away without the group panel. A web page goes back
+//! document read a moment ago is a click away without the group panel. A keyboard's Back and
+//! Forward keys do the same, and so do a mouse's buttons on Android, which sends them as those
+//! keys (as it does a phone's back gesture). A web page goes back
 //! through its own pages first and passes the button on once it has none left that way
 //! ([`crate::web_view::State::file_steps`]); so does a button pressed on its tab's tool bar
 //! ([`crate::web_view::Order::Step`]).
@@ -8,7 +10,7 @@
 //! The history is of the open windows: one that has closed (its file closed, the group changed) is
 //! passed over.
 
-use egui::PointerButton;
+use egui::{Key, PointerButton};
 use serde_json::json;
 
 use crate::SheetApp;
@@ -40,11 +42,19 @@ pub(crate) fn track(app: &mut SheetApp) {
     h.front = now;
 }
 
-/// The mouse's Back and Forward buttons anywhere in the window, and those a web page passed on.
-/// On a web tab's tool bar (its address line) they go to the page first, as on the page itself.
+/// The mouse's Back and Forward buttons anywhere in the window (or the Back and Forward keys), and
+/// those a web page passed on. On a web tab's tool bar (its address line) they go to the page
+/// first, as on the page itself.
 pub(crate) fn input(app: &mut SheetApp, ctx: &egui::Context) {
-    let (back, forward, pos) =
-        ctx.input(|i| (i.pointer.button_pressed(PointerButton::Extra1), i.pointer.button_pressed(PointerButton::Extra2), i.pointer.interact_pos()));
+    let (back, forward, pos) = ctx.input(|i| {
+        // A key held down steps once, as a button does.
+        let key = |k: Key| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k));
+        (
+            i.pointer.button_pressed(PointerButton::Extra1) || key(Key::BrowserBack),
+            i.pointer.button_pressed(PointerButton::Extra2) || key(Key::BrowserForward),
+            i.pointer.interact_pos(),
+        )
+    });
     let mut steps: Vec<bool> = std::mem::take(&mut app.web.file_steps);
     // A menu or the group panel floating over the tab is the app's, not the page's.
     let floating = pos.and_then(|p| ctx.layer_id_at(p)).is_some_and(|l| l.order != egui::Order::Background);
