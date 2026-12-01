@@ -11,7 +11,7 @@
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E)
 [![라이선스](https://img.shields.io/badge/%EB%9D%BC%EC%9D%B4%EC%84%A0%EC%8A%A4-MIT%20%2F%20Apache--2.0-blue)](#라이선스)
 
-[**⬇ 다운로드**](https://github.com/hulbo/monun/releases/latest) · [기능 안내](docs/FEATURES.md) · [릴리스 노트](https://github.com/hulbo/monun/releases) · [문의 · 버그 신고](https://github.com/hulbo/monun/issues)
+[**⬇ 다운로드**](https://github.com/hulbo/monun/releases/latest) · [기능 안내](docs/FEATURES.md) · [안드로이드 앱](docs/ANDROID.md) · [릴리스 노트](https://github.com/hulbo/monun/releases) · [문의 · 버그 신고](https://github.com/hulbo/monun/issues)
 
 ![모눈 메인 화면: 분기 매출 통합 문서와 폴더로 나뉜 그룹 패널](docs/images/main.png)
 
@@ -25,6 +25,7 @@
 - **Markdown · SQL · 소스 코드 · API 요청 · Word · 한글 · PDF**를 같은 창의 탭으로 엽니다.
 - 파일을 **그룹 · 폴더 · 프로젝트**로 묶어 두면, 그룹을 바꿀 때 그 파일들이 그대로 다시 열립니다.
 - 설치 파일 하나(약 30MB), 관리자 권한 없이 설치, 인터넷 없이 동작합니다.
+- 폰과 삼성 덱스에서 GitHub 저장소의 파일을 읽는 [안드로이드 앱](#안드로이드-앱-조회용-만드는-중)도 만들고 있습니다.
 
 ## 주요 기능
 
@@ -41,12 +42,30 @@
 
 ## 설치
 
-1. **[최신 릴리스](https://github.com/hulbo/monun/releases/latest)**의 Assets에서 `Monun-<버전>-Setup.exe`를 받아 실행합니다.
+1. [**최신 릴리스**](https://github.com/hulbo/monun/releases/latest)의 Assets에서 `Monun-<버전>-Setup.exe`를 받아 실행합니다.
 2. 'Windows의 PC 보호' 창이 뜨면 **추가 정보 → 실행**을 누릅니다(코드 서명이 없는 설치 파일입니다).
 
 - Windows 10/11 x64에서 동작하고, 지금 사용자에게만 설치됩니다(`%LOCALAPPDATA%\Programs\Monun`).
 - **업데이트:** 설치한 모눈이 새 릴리스를 스스로 확인해 알려 주고, '업데이트'를 누르면 받아서 설치한 뒤 다시 켜집니다. 바탕화면의 **'모눈 업데이트'** 바로가기를 누르면 바로 최신 버전이 됩니다. 설정(`%APPDATA%\Monun`)은 그대로 남습니다.
 - 새 통합 문서의 기본 글꼴은 [D2Coding](https://github.com/naver/d2codingfont)입니다. 모눈에 들어 있지 않으니 따로 설치하세요(없으면 다른 글꼴로 보입니다).
+
+## 안드로이드 앱 (조회용, 만드는 중)
+
+폰과 삼성 덱스에서 **GitHub 저장소의 파일을 읽기 전용으로 보는** 모눈입니다. Windows판과 같은 코드로 만들어 엑셀 · Markdown · 텍스트 · PDF · Word · 한글 문서를 같은 화면으로 엽니다.
+
+- **보기 전용:** 필터 · 정렬처럼 보는 데 필요한 조작은 됩니다. 저장 · 내보내기 · 인쇄는 하지 않고, 저장소에도 아무것도 쓰지 않습니다.
+- **폰과 덱스:** 폰에서는 리본을 접고 손가락으로 스크롤 · 확대합니다. 덱스 창이나 태블릿처럼 넓은 화면에서는 PC와 같은 배치가 되고, 마우스 · 키보드가 PC처럼 동작합니다.
+- **토큰:** 볼 저장소 하나에 읽기 권한만 준 GitHub 토큰을 넣습니다. 토큰은 폰의 앱 저장소에만 남습니다.
+
+**설치:** Play 스토어나 릴리스에는 올리지 않습니다. PC에서 직접 빌드해 USB로 폰에 설치합니다.
+
+1. PC에 Android Studio를 설치하고(SDK · JDK 포함) 이 저장소를 받습니다.
+2. `pwsh scripts/android.ps1 -Setup -NoInstall`로 나머지 빌드 도구(NDK, Rust 안드로이드 대상, cargo-apk)를 설치합니다.
+3. 폰에서 개발자 옵션 › **USB 디버깅**을 켜고 USB로 PC에 연결해 허용합니다.
+4. `pwsh scripts/android.ps1`로 빌드해 설치합니다(처음 빌드는 10~20분).
+5. 앱의 첫 화면에 저장소와 토큰을 넣고 **연결**을 누릅니다.
+
+자세한 순서, 토큰 만드는 법, 덱스, 문제 해결은 [**안드로이드 앱 안내**](docs/ANDROID.md)에 있습니다.
 
 ## 빠르게 시작하기
 
@@ -78,7 +97,8 @@
 
 | 문서 | 내용 |
 |---|---|
-| [기능 안내](docs/FEATURES.md) | 창과 파일, 그룹 · 폴더 · 프로젝트, 메모, 엑셀, Markdown, 소스, API 요청, Word, 한글, 보기 전용 파일, 설정 |
+| [기능 안내](docs/FEATURES.md) | 창과 파일, 그룹 · 폴더 · 프로젝트, 메모, 엑셀, Markdown, 소스, API 요청, Word, 한글, 보기 전용 파일, 설정, 안드로이드 |
+| [안드로이드 앱](docs/ANDROID.md) | 폰 · 덱스용 조회 앱: 할 수 있는 것, 설치, 토큰, 덱스, 문제 해결 |
 | [릴리스 노트](https://github.com/hulbo/monun/releases) | 버전별 변경 사항과 설치 파일 |
 | [개발 가이드](docs/DEVELOPMENT.md) | 직접 빌드하기, 저장소 구조, 테스트, 릴리스 만들기 |
 | [기획서](docs/PLANNING.md) | 만든 배경, 목표, 원칙, 설계 |
