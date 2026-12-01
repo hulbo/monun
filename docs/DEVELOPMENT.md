@@ -45,6 +45,8 @@ NanoGit의 방식과 같습니다(`crates/ui-egui/src/update.rs`).
 
 ### 안드로이드 (조회용, 만드는 중)
 
+설치 안내(집 PC에서 폰에 설치하기, 폰 준비, 토큰, 덱스)는 [ANDROID.md](ANDROID.md), 빌드와 설치는 `pwsh scripts/android.ps1`(`-Setup`, `-Emulator`, `-NoInstall`, `-Serial`)입니다.
+
 `apps/monun-android`는 같은 모눈을 안드로이드의 NativeActivity에서 eframe(OpenGL ES)으로 띄웁니다. 다른 대상에서는 빈 라이브러리라 작업 공간의 빌드와 테스트에 끼지 않습니다(`default-members`에도 없음).
 
 - 준비물: Android SDK(플랫폼 · build-tools · platform-tools), NDK r27(`sdkmanager "ndk;27.2.12479018"`), JDK 17, `rustup target add aarch64-linux-android x86_64-linux-android`, `cargo install cargo-apk --locked`.
@@ -64,7 +66,8 @@ adb logcat -s monun                                                          # �
 - GitHub에서 읽기: 시작 화면 자리에 저장소의 파일 목록이 나옵니다(`crates/ui-egui/src/github.rs`, 기능 `github`, `SheetApp::github`). `git/trees`로 목록을 한 번에 받고, 누른 파일은 `contents`(raw)로 받아 앱 저장소의 `github/<소유자>/<저장소>/<브랜치>/…`에 사본으로 두고 읽기 전용(`DocState::read_only`: 변경됨으로 치지 않고, 저장 · 내보내기 · 인쇄 거부)으로 엽니다. 인증서는 안드로이드에서 내장 루트(webpki-roots)로 확인합니다. 저장소 · 브랜치 · 토큰은 앱 전용 저장소의 `github.json`에 둡니다(다른 앱은 읽지 못함, 저장소에 쓰지 않음).
 - 문서 뷰어: 기능 `github`, `pdf`, `word`, `hwp`를 켭니다(`slides`는 WebView2, `api`는 데스크톱 전용). 안드로이드에는 PC의 글꼴 폴더가 없어서, 한글 문서(`hwp_view::render`)는 `/system/fonts`의 Noto CJK · Roboto · Droid Sans Mono를 읽고 대체 글꼴을 Noto Serif/Sans CJK KR로 두며, Word 문서(`word_view::android_fonts`)는 `NotoSansCJK-Regular.ttc`를 WordCraft의 `FontDb::add_font`로 넣습니다(WordCraft의 대체 목록이 Noto Sans CJK SC/JP를 찾음). PDF가 품지 않은 CJK 글꼴의 대체는 PdfCraft가 Windows · macOS의 정해진 글꼴로만 하므로, 안드로이드에서는 빠집니다.
 - 에뮬레이터에서 시험하기: 앱 저장소의 `github.json`에 `"api": "http://10.0.2.2:<포트>"`를 넣으면 이 PC에서 띄운 가짜 API 서버(`git/trees`와 `contents`만 답하면 됨)의 파일을 엽니다. `adb push`로 `/data/local/tmp`에 둔 뒤 `adb shell run-as kr.hulbo.monun cp /data/local/tmp/github.json files/github.json`. 같은 항목이 GitHub Enterprise 서버(`https://호스트/api/v3`)에도 쓰입니다.
-- 좁은 화면: 폭이 600pt(`ribbon::title_bar::NARROW_W`)보다 좁으면 제목 표시줄에서 프로젝트 · 그룹 단추, 메모, 테마 전환, 자동 저장, 홈 · 저장, 실행 취소 목록, 리본 접기를 뺍니다(PC 창은 최소 640). 폰에서는 리본을 접고 그룹 패널을 가장자리 손잡이로 넣어 두며(누르면 열리고 바깥을 누르면 닫힘), 수식 입력줄을 끕니다. 손가락 끌기 스크롤과 두 손가락 확대는 시트가 원래 합니다.
+- 덱스 · 넓은 창: 폭이 `ribbon::NARROW_W`(600pt)를 넘나들 때 셸이 배치를 바꿉니다(넓으면 리본 펼침 · 그룹 패널 옆 · 수식 입력줄, 좁으면 그 반대). 매니페스트의 `configChanges`가 크기 · 밀도 · 키보드 변화를 받아 창 크기를 바꾸거나 덱스를 켜고 꺼도 활동이 다시 시작되지 않고, `com.samsung.android.keepalive.density`로 덱스 전환 때 앱이 살아 있습니다. winit 포크는 안드로이드의 모든 포인터를 터치로 넘기고(휠 · 버튼 · 호버는 버림) 키 이벤트에 보조키를 싣지 않습니다. 그래서 셸이 Shift · Ctrl · Alt를 키 이벤트로 추적해 붙이고(`hold_modifiers`), 덱스(UI 모드 Desk)에서는 터치 이벤트를 빼서 끌기가 선택이 되게 합니다(`as_a_mouse`). 휠 · 오른쪽 클릭 · 호버는 winit 포크를 고쳐야 합니다.
+- 좁은 화면: 폭이 600pt(`ribbon::NARROW_W`)보다 좁으면 제목 표시줄에서 프로젝트 · 그룹 단추, 메모, 테마 전환, 자동 저장, 홈 · 저장, 실행 취소 목록, 리본 접기를 뺍니다(PC 창은 최소 640). 폰에서는 리본을 접고 그룹 패널을 가장자리 손잡이로 넣어 두며(누르면 열리고 바깥을 누르면 닫힘), 수식 입력줄을 끕니다. 손가락 끌기 스크롤과 두 손가락 확대는 시트가 원래 합니다.
 - `android_main`은 안드로이드가 이름으로 찾아 부르므로 `#[unsafe(no_mangle)]`이 필요합니다. 이 크레이트만 `unsafe_code`를 `deny`로 두고 그 속성 하나만 허용합니다.
 
 ## 저장소 구조

@@ -34,13 +34,12 @@ fn android_main(android: AndroidApp) {
             // Nothing of a PC's: no working root, no groups to reopen.
             monun_ui_egui::projects::detach(&mut app);
             app.ui.language = monun_ui_egui::i18n::Language::system();
-            narrow(&mut app);
             // The start page is the repository's files.
             let settings = data.as_deref().and_then(load).unwrap_or_default();
             let cache = data.clone().unwrap_or_else(std::env::temp_dir).join("github");
             app.github = Some(github::State::new(settings, cache));
             SheetApp::setup_context_for_language(&cc.egui_ctx, app.ui.dark, app.ui.language);
-            Ok(Box::new(Shell { app, android, insets: None, data }))
+            Ok(Box::new(Shell { app, android, insets: None, data, wide: None, held: egui::Modifiers::NONE }))
         }),
     );
     if let Err(e) = result {
@@ -48,10 +47,47 @@ fn android_main(android: AndroidApp) {
     }
 }
 
-/// A phone's screen: the ribbon folded to its tabs and the group panel tucked into the edge.
-fn narrow(app: &mut SheetApp) {
-    app.ui.ribbon_collapsed = true;
-    app.ui.group_tucked = true;
+/// Lays the window out for its width, as it starts and as it turns wide or narrow: a phone's
+/// screen has the ribbon folded to its tabs, the group panel tucked into the edge and no formula
+/// bar; a wide one (Samsung DeX, a tablet, an unfolded phone) is laid out as on a PC.
+fn lay_out(app: &mut SheetApp, wide: bool) {
+    app.ui.ribbon_collapsed = !wide;
+    app.ui.group_tucked = !wide;
+    app.session.prefs.formula_bar = wide;
+}
+
+/// Android's key events carry no modifiers: the Shift, Ctrl and Alt keys held, as their presses and
+/// releases say, put on every key and button event, so Shift+arrows select and
+/// Ctrl+arrows jump as on a PC.
+fn hold_modifiers(held: &mut egui::Modifiers, raw: &mut egui::RawInput) {
+    use egui::Key;
+    for e in &mut raw.events {
+        match e {
+            egui::Event::Key { key, pressed, modifiers, .. } => {
+                match key {
+                    Key::ShiftLeft | Key::ShiftRight => held.shift = *pressed,
+                    Key::ControlLeft | Key::ControlRight => {
+                        held.ctrl = *pressed;
+                        held.command = *pressed;
+                    }
+                    Key::AltLeft | Key::AltRight => held.alt = *pressed,
+                    _ => {}
+                }
+                *modifiers = *held;
+            }
+            egui::Event::PointerButton { modifiers, .. } | egui::Event::MouseWheel { modifiers, .. } => *modifiers = *held,
+            _ => {}
+        }
+    }
+}
+
+/// Samsung DeX (Android's desk mode): its mouse comes as touches, so a drag would scroll the sheet.
+/// Without the touches the same pointer selects as a PC's mouse does.
+fn as_a_mouse(android: &AndroidApp, raw: &mut egui::RawInput) {
+    use winit::platform::android::activity::ndk::configuration::UiModeType;
+    if android.config().ui_mode_type() == UiModeType::Desk {
+        raw.events.retain(|e| !matches!(e, egui::Event::Touch { .. }));
+    }
 }
 
 /// The repository and token kept in `data`, if any.
@@ -78,6 +114,10 @@ struct Shell {
     insets: Option<[i32; 4]>,
     /// The app's own storage.
     data: Option<PathBuf>,
+    /// Whether the window was last laid out wide ([`lay_out`]).
+    wide: Option<bool>,
+    /// The modifier keys held ([`hold_modifiers`]).
+    held: egui::Modifiers,
 }
 
 impl Shell {
@@ -95,6 +135,8 @@ impl Shell {
 impl eframe::App for Shell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.app.raw_input_hook(ctx, raw);
+        hold_modifiers(&mut self.held, raw);
+        as_a_mouse(&self.android, raw);
         let Some(bars) = self.bars() else { return };
         if self.insets != Some(bars) {
             log::info!("system bars (px from left, top, right, bottom): {bars:?}");
@@ -123,6 +165,11 @@ impl eframe::App for Shell {
         // leave. Under the status bar the accent colour, so its white icons read on a light theme;
         // under the navigation bar the window's.
         let room = ui.ctx().content_rect();
+        let wide = room.width() >= monun_ui_egui::ribbon::NARROW_W;
+        if self.wide != Some(wide) {
+            self.wide = Some(wide);
+            lay_out(&mut self.app, wide);
+        }
         let whole = ui.max_rect();
         ui.painter().rect_filled(whole, 0.0, ui.visuals().panel_fill);
         let status = egui::Rect::from_min_max(whole.min, egui::pos2(whole.max.x, room.min.y));

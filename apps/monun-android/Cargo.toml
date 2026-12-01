@@ -58,8 +58,17 @@ label = "모눈"
 # No action bar: the app draws its own title bar, and an action bar's room would stay empty above it.
 theme = "@android:style/Theme.DeviceDefault.Light.NoActionBar"
 
+# Resized (a DeX window, an unfolded phone), moved between screens or given a keyboard, the activity
+# carries on rather than starting over (losing the files open).
 [package.metadata.android.application.activity]
-config_changes = "orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+config_changes = "orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode"
+resizeable_activity = true
+launch_mode = "singleTask"
+
+# Samsung DeX: the app stays alive as the screen's density changes going in and out of DeX.
+[[package.metadata.android.application.meta_data]]
+name = "com.samsung.android.keepalive.density"
+value = "true"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"

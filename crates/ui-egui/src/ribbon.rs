@@ -22,6 +22,7 @@ mod page_layout;
 mod review;
 mod shortcuts;
 mod title_bar;
+pub use title_bar::{NARROW_W, narrow};
 mod view;
 
 use automate::automate;

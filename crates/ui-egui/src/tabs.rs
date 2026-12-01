@@ -550,12 +550,17 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                         let z = ((zoom as f32 / 10.0).floor() * 10.0 + 10.0).min(400.0);
                         app.run_or_alert("view.zoom", json!({"percent": z}));
                     }
-                    let mut z = zoom as f32;
-                    let slider = ui.add(egui::Slider::new(&mut z, 10.0..=400.0).show_value(false).logarithmic(true));
-                    ui.ctx().accesskit_node_builder(slider.id, |node| node.set_label(app.ui.language.tr("Zoom")));
-                    if slider.changed() {
-                        let _ = app.session.run("view.zoom", json!({"percent": z.round()}));
-                        app.remember_doc_view();
+                    // A phone's narrow bar keeps Zoom In and Out for the selection's statistics:
+                    // the slider and the page views step aside.
+                    let narrow = crate::ribbon::narrow(ui.ctx());
+                    if !narrow {
+                        let mut z = zoom as f32;
+                        let slider = ui.add(egui::Slider::new(&mut z, 10.0..=400.0).show_value(false).logarithmic(true));
+                        ui.ctx().accesskit_node_builder(slider.id, |node| node.set_label(app.ui.language.tr("Zoom")));
+                        if slider.changed() {
+                            let _ = app.session.run("view.zoom", json!({"percent": z.round()}));
+                            app.remember_doc_view();
+                        }
                     }
                     if crate::widgets::icon_button(ui, Icon::Minus, t.text_dim, "Zoom Out", vec2(18.0, 18.0)).clicked() {
                         let z = ((zoom as f32 / 10.0).ceil() * 10.0 - 10.0).max(10.0);
@@ -579,11 +584,16 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                         text(ui, egui::RichText::new(size).font(theme::ui_font(12.5)).color(t.text_dim));
                         return;
                     }
-                    for (icon, tip, mode, cmd) in [
-                        (Icon::PageBreak, "Page Break Preview", "pageBreakPreview", "view.pageBreakPreview"),
-                        (Icon::PageLayout, "Page Layout", "pageLayout", "view.pageLayout"),
-                        (Icon::Normal, "Normal", "normal", "view.normal"),
-                    ] {
+                    let views: &[(Icon, &str, &str, &str)] = if narrow {
+                        &[]
+                    } else {
+                        &[
+                            (Icon::PageBreak, "Page Break Preview", "pageBreakPreview", "view.pageBreakPreview"),
+                            (Icon::PageLayout, "Page Layout", "pageLayout", "view.pageLayout"),
+                            (Icon::Normal, "Normal", "normal", "view.normal"),
+                        ]
+                    };
+                    for &(icon, tip, mode, cmd) in views {
                         let (r, resp) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::click());
                         let cur = app.session.active().and_then(|d| d.wb.active().map(|s| s.view.as_str())).unwrap_or("normal");
                         if cur == mode {

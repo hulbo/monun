@@ -17,7 +17,8 @@ of the user's clients or work, nor paths, people or systems from the user's docu
 Cargo workspace, layered (`cargo xtask layers`): `core`/`numfmt` → `formula`/`functions` →
 `model`/`calc`/`xlsx` → `chart` → `engine` → `ui-egui`/`mcp` → `apps/monun` (desktop),
 `apps/monun-cli`, `apps/monun-web`, `apps/monun-android` (a read-only viewer in the making, built
-with `cargo apk`; see `docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on egui.
+and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROID.md`, the design
+`docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on egui.
 - Worksheet functions: `crates/functions/src/*.rs` (`f!(...)` rows plus tests).
 - Commands (every user-visible action): `crates/engine/src/cmd/*`; UI-only ones in `crates/ui-egui`.
 - UI: `crates/ui-egui` (ribbon, grid painting in `grid/quadrant.rs` and `grid/cell_paint.rs`,
