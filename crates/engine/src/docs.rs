@@ -152,6 +152,10 @@ pub fn text_file_bytes(doc: &Document) -> Vec<u8> {
 }
 
 /// Refused for every change to a PDF file and for saving, exporting or printing it.
+/// What a copy opened to read ([`crate::DocState::read_only`]) answers a save, an export or a
+/// print.
+pub const COPY_READ_ONLY: &str = "This file is a copy opened to read: it isn't saved, exported or printed.";
+
 pub const PDF_READ_ONLY: &str = "A PDF file can only be read in Monun.";
 
 /// Refused for changes to a Word document's tab and for saving, exporting or printing it through

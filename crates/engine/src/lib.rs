@@ -229,6 +229,9 @@ pub struct DocState {
     /// The file's time and size on disk when this document last read or wrote it: another
     /// program's change shows as a difference ([`DocState::changed_on_disk`]).
     pub disk: Option<io::DiskStamp>,
+    /// A copy opened to read (a repository's file on a phone): it is never saved, exported or
+    /// printed ([`crate::cmd::writable`]), nor counted as changed.
+    pub read_only: bool,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -334,10 +337,13 @@ impl DocState {
             edits: None,
             go_to_recent: vec![],
             disk: None,
+            read_only: false,
         }
     }
+    /// Changed since it was opened or saved. A copy opened to read ([`DocState::read_only`]) never
+    /// is: what is done to it in the window (a filter, a sort) is never asked to be saved.
     pub fn is_dirty(&self) -> bool {
-        !Arc::ptr_eq(&self.wb, &self.saved)
+        !self.read_only && !Arc::ptr_eq(&self.wb, &self.saved)
     }
     pub fn sheet_index(&self) -> usize {
         self.wb.active_sheet()

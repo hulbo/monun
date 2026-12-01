@@ -232,6 +232,11 @@ pub(crate) fn new_file_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut crate::di
 /// What shows while no file is open: New workbook, Markdown document, SQL or text file, Open…
 /// and the recent files. Ctrl+N and Ctrl+O work here too (no sheet takes the keys).
 pub fn start_page(app: &mut SheetApp, ui: &mut Ui) {
+    // With a repository to read (the Android app), its files are what there is to open.
+    if app.github.is_some() {
+        crate::github::page(app, ui);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let lang = app.ui.language;
     let (new, open) =

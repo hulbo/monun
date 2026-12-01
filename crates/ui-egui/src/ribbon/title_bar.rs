@@ -117,6 +117,12 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
         ui.label(label);
     }
     let quick_from = ui.cursor().left();
+    // With a repository to read, the way back to its files.
+    if let Some(gh) = app.github.as_mut()
+        && icon_button(ui, Icon::Folder, t.text_dim, "Repository files", vec2(26.0, ch)).clicked()
+    {
+        gh.browsing = true;
+    }
     if !narrow {
         autosave_switch(app, ui, t);
         ui.add_space(6.0);

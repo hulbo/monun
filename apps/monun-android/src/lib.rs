@@ -3,9 +3,15 @@
 //! The library is empty on other targets, so the workspace builds, lints and tests as before.
 #![cfg(target_os = "android")]
 
+use std::path::{Path, PathBuf};
+
 use monun_engine::Session;
+use monun_ui_egui::github;
 use monun_ui_egui::{Services, SheetApp};
 use winit::platform::android::activity::AndroidApp;
+
+/// Where the repository read and its token are kept, in the app's own storage.
+const SETTINGS: &str = "github.json";
 
 /// Where Android starts the app: `android-activity` calls it by this exported name.
 // Exporting the name is all the attribute does; nothing in the crate runs unsafe code.
@@ -14,6 +20,8 @@ use winit::platform::android::activity::AndroidApp;
 fn android_main(android: AndroidApp) {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("monun"));
     let options = eframe::NativeOptions { android_app: Some(android.clone()), renderer: eframe::Renderer::Glow, ..Default::default() };
+    // The app's own storage (no other app reads it): the settings, and the files' copies.
+    let data = android.internal_data_path();
     let result = eframe::run_native(
         "Monun",
         options,
@@ -27,8 +35,12 @@ fn android_main(android: AndroidApp) {
             monun_ui_egui::projects::detach(&mut app);
             app.ui.language = monun_ui_egui::i18n::Language::system();
             narrow(&mut app);
+            // The start page is the repository's files.
+            let settings = data.as_deref().and_then(load).unwrap_or_default();
+            let cache = data.clone().unwrap_or_else(std::env::temp_dir).join("github");
+            app.github = Some(github::State::new(settings, cache));
             SheetApp::setup_context_for_language(&cc.egui_ctx, app.ui.dark, app.ui.language);
-            Ok(Box::new(Shell { app, android, insets: None }))
+            Ok(Box::new(Shell { app, android, insets: None, data }))
         }),
     );
     if let Err(e) = result {
@@ -42,12 +54,30 @@ fn narrow(app: &mut SheetApp) {
     app.ui.group_tucked = true;
 }
 
+/// The repository and token kept in `data`, if any.
+fn load(data: &Path) -> Option<github::Settings> {
+    let text = std::fs::read(data.join(SETTINGS)).ok()?;
+    serde_json::from_slice(&text).map_err(|e| log::warn!("{SETTINGS}: {e}")).ok()
+}
+
+/// Keeps the repository and token in `data`.
+fn save(data: &Path, settings: &github::Settings) {
+    let written = serde_json::to_vec_pretty(settings)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| std::fs::write(data.join(SETTINGS), bytes).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        log::error!("{SETTINGS}: {e}");
+    }
+}
+
 /// The app eframe runs, and the activity it runs in.
 struct Shell {
     app: SheetApp,
     android: AndroidApp,
     /// The bars' margins last given to egui (logged as they change).
     insets: Option<[i32; 4]>,
+    /// The app's own storage.
+    data: Option<PathBuf>,
 }
 
 impl Shell {
@@ -77,6 +107,15 @@ impl eframe::App for Shell {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.app.logic(ctx);
+        // The repository's settings, kept as soon as they change.
+        if let Some(gh) = self.app.github.as_mut()
+            && gh.changed
+        {
+            gh.changed = false;
+            if let Some(data) = &self.data {
+                save(data, &gh.settings);
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

@@ -100,6 +100,7 @@ impl SheetApp {
             folder_pending: Default::default(),
             doc_paths: Default::default(),
             api: Default::default(),
+            github: None,
             update: Default::default(),
             project_loaded: None,
             project_arrivals: Vec::new(),
@@ -274,7 +275,9 @@ impl SheetApp {
             self.backstage = None;
         }
         // With file tabs and no file open, the start page shows: no ribbon, sheet or File view.
-        let start_page = self.file_tabs && self.session.active().is_none();
+        // With a repository to read, its files show there over the open files too, when asked.
+        let browsing = self.github.as_ref().is_some_and(|g| g.browsing);
+        let start_page = self.file_tabs && (self.session.active().is_none() || browsing);
         if self.file_tabs {
             crate::file_tabs::keys(self, &ctx);
         }

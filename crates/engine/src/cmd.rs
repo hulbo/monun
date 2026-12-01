@@ -101,6 +101,7 @@ pub fn has_doc(s: &Session) -> std::result::Result<(), String> {
 pub fn writable(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     match s.active() {
+        Some(d) if d.read_only => Err(crate::docs::COPY_READ_ONLY.into()),
         Some(d) if d.is_pdf() => Err(crate::docs::PDF_READ_ONLY.into()),
         Some(d) if d.is_image() => Err(crate::docs::IMAGE_READ_ONLY.into()),
         Some(d) if d.is_web() => Err(crate::docs::WEB_READ_ONLY.into()),

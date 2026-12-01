@@ -27,6 +27,7 @@ mod floating_pictures;
 pub mod fonts;
 pub mod formula_bar;
 mod formula_locale;
+pub mod github;
 pub mod grid;
 pub mod group_folders;
 pub mod groups;
@@ -502,6 +503,9 @@ pub struct SheetApp {
     pub(crate) doc_paths: std::collections::HashMap<u64, Option<String>>,
     /// The API request tabs: what each shows and the request each has on its way ([`api_view`]).
     pub(crate) api: api_view::State,
+    /// A GitHub repository's files to read, in the start page's place (the Android app's; `None`
+    /// elsewhere) ([`github`]).
+    pub github: Option<github::State>,
     /// Updates from the GitHub releases ([`update`]).
     pub update: update::State,
     /// The project of the root in use, as read in this run ([`projects`]); `None` for This PC, or

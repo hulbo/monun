@@ -84,6 +84,11 @@ with `cargo apk`; see `docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on
   `@Name = value`; the folders' headers go too. `send.rs` sends on a thread with `ureq` (rustls,
   certificates by Windows' store through the platform verifier; `=3.5.1`, the version WordCraft's
   font store builds).
+- GitHub viewer (the Android app's start page): `crates/ui-egui/src/github.rs` (feature `github`,
+  `SheetApp::github`, `None` on the desktop). It lists a repository with `git/trees`, fetches a file
+  tapped with `contents` (raw) on a thread, copies it to the app's storage and opens the copy
+  read-only (`DocState::read_only`: never dirty; `writable` refuses saves, exports and prints).
+  Certificates: Mozilla's built in on Android (`RootCerts::WebPki`), the platform verifier elsewhere.
 - Web tabs: `crates/ui-egui/src/web_view.rs` and `apps/monun/src/web.rs` (Windows). An HTML file or
   a site link (`.url`, which New › Site Link writes) is an empty read-only tab to the engine
   (`TextKind::Web`, `docs::web_workbook`). Each frame the tab lists which page shows where
