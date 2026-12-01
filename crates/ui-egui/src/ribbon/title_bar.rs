@@ -31,6 +31,17 @@ pub(super) const TITLE_BAR_H: f32 = if MAC { MAC_TITLE_BAR } else { 38.0 };
 /// The tallest title-bar controls, smaller on macOS to keep a margin in the shorter bar.
 pub(super) const TITLE_CONTROL_H: f32 = if MAC { 22.0 } else { 26.0 };
 
+/// Narrower than this (a phone; a PC's window is at least 640 wide), the title bar keeps what a
+/// small screen needs: the project and group buttons (the group panel lists the groups), the
+/// memos' button, the theme switch (the View tab has it), AutoSave, Home and Save (File has them),
+/// the undo list and the ribbon's collapse button (a tab shows its commands) step aside.
+pub const NARROW_W: f32 = 600.0;
+
+/// Whether the window is a phone's: narrower than [`NARROW_W`].
+pub fn narrow(ctx: &egui::Context) -> bool {
+    ctx.content_rect().width() < NARROW_W
+}
+
 /// Draws the title bar: drag/maximize, the ribbon tabs, then AutoSave toggle and
 /// Home/Save/Undo/Redo/More, with search, share, comments and theme controls at the right. The
 /// window's own title already names the workbook, so the bar repeats no title and the tabs need
@@ -92,39 +103,26 @@ const QUICK_GUESS: f32 = 190.0;
 /// don't fit wait in an overflow list (»), and in a very narrow bar AutoSave's label goes first.
 fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     ui.spacing_mut().item_spacing.x = 2.0;
+    let narrow = narrow(ui.ctx());
     let quick_id = egui::Id::unique("monun.title_quick_w");
     let quick = ui.ctx().data(|d| d.get_temp::<f32>(quick_id)).unwrap_or(QUICK_GUESS);
     let label = egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim);
     let label_w = ui.painter().layout_no_wrap(app.ui.language.tr("AutoSave").to_string(), theme::ui_font(12.5), t.text_dim).size().x + 2.0;
-    let show_label = width - 16.0 - quick - label_w >= super::TABS_MIN;
+    let show_label = !narrow && width - 16.0 - quick - label_w >= super::TABS_MIN;
     let tabs_room = width - 16.0 - quick - if show_label { label_w } else { 0.0 };
     super::tab_strip_within(app, ui, tabs_room);
-    ui.add_space(16.0);
+    ui.add_space(if narrow { 6.0 } else { 16.0 });
     // AutoSave toggle (saves after each change when the workbook has a file).
     if show_label {
         ui.label(label);
     }
     let quick_from = ui.cursor().left();
-    let on = app.ui.autosave;
-    let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
-    ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
-    ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
-    let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
-    ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
-    if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
-        app.toggle_autosave();
+    if !narrow {
+        autosave_switch(app, ui, t);
+        ui.add_space(6.0);
     }
-    ui.add_space(6.0);
-    let __k = icon_button(ui, Icon::Home, t.text_dim, "Home", vec2(26.0, ch));
-    control_keytip(app, ui, &__k, "start");
-    if __k.clicked() {
-        app.open_dialog("start", json!({}));
-    }
-    if icon_button(ui, Icon::Save, t.text_dim, "Save", vec2(26.0, ch)).clicked()
-        // File operations must include the cell the user is still editing (as the File > Save menu item already does).
-        && app.commit_edit(0, 0, false, false)
-    {
-        app.run_or_alert("file.save", json!({}));
+    if !narrow {
+        home_and_save(app, ui, t, ch);
     }
     // The commands' own availability: there must be a step, and no undo group may be open on
     // the document (an action that spans several calls is still running).
@@ -136,22 +134,9 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     if undo.clicked() && can_undo {
         app.run_or_alert("edit.undo", json!({}));
     }
-    let undo_list = icon_button(ui, Icon::Chevron, t.text_dim, "Undo list", vec2(14.0, ch));
-    egui::Popup::menu(&undo_list).show(|ui| {
-        let labels: Vec<String> = if can_undo {
-            app.session.active().map(|d| d.undo.iter().rev().take(20).map(|e| e.label.clone()).collect()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if labels.is_empty() {
-            ui.label(app.ui.language.tr("Can't Undo"));
-        }
-        for (i, l) in labels.iter().enumerate() {
-            if ui.button(format!("{} {l}", app.ui.language.tr("Undo"))).clicked() {
-                app.run_or_alert("edit.undo", json!({"steps": i + 1}));
-            }
-        }
-    });
+    if !narrow {
+        undo_list(app, ui, t, ch, can_undo);
+    }
     let redo = icon_button(ui, Icon::Redo, if can_redo { t.text_dim } else { t.text_disabled }, "Redo", vec2(26.0, ch));
     redo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_redo, "Redo"));
     if redo.clicked() && can_redo {
@@ -178,6 +163,54 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     ui.ctx().data_mut(|d| d.insert_temp(quick_id, quick));
 }
 
+/// Home (the start dialog) and Save.
+fn home_and_save(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32) {
+    let __k = icon_button(ui, Icon::Home, t.text_dim, "Home", vec2(26.0, ch));
+    control_keytip(app, ui, &__k, "start");
+    if __k.clicked() {
+        app.open_dialog("start", json!({}));
+    }
+    if icon_button(ui, Icon::Save, t.text_dim, "Save", vec2(26.0, ch)).clicked()
+        // File operations must include the cell the user is still editing (as the File > Save menu item already does).
+        && app.commit_edit(0, 0, false, false)
+    {
+        app.run_or_alert("file.save", json!({}));
+    }
+}
+
+/// The AutoSave switch: saves after each change when the workbook has a file.
+fn autosave_switch(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
+    let on = app.ui.autosave;
+    let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
+    ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
+    ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
+    let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
+    ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
+    if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
+        app.toggle_autosave();
+    }
+}
+
+/// The list beside Undo: the last steps, any of them undone back to.
+fn undo_list(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, can_undo: bool) {
+    let undo_list = icon_button(ui, Icon::Chevron, t.text_dim, "Undo list", vec2(14.0, ch));
+    egui::Popup::menu(&undo_list).show(|ui| {
+        let labels: Vec<String> = if can_undo {
+            app.session.active().map(|d| d.undo.iter().rev().take(20).map(|e| e.label.clone()).collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if labels.is_empty() {
+            ui.label(app.ui.language.tr("Can't Undo"));
+        }
+        for (i, l) in labels.iter().enumerate() {
+            if ui.button(format!("{} {l}", app.ui.language.tr("Undo"))).clicked() {
+                app.run_or_alert("edit.undo", json!({"steps": i + 1}));
+            }
+        }
+    });
+}
+
 /// The right of the title bar, right to left: search, then (with file tabs) the file in front, its
 /// group, its project and the group panel's button (else Share), the memo panel's button, the
 /// theme switch and the ribbon's collapse button.
@@ -190,17 +223,20 @@ fn right_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32) {
     }
     // With file tabs the group button takes Share's place; File › Export and Save a
     // Copy keep what Share offered.
+    let narrow = narrow(ui.ctx());
     if app.file_tabs {
         // Right to left: the project, its group, then the file in front.
         crate::groups::file_button(app, ui, t);
-        crate::groups::button(app, ui, t);
-        crate::projects::button(app, ui, t);
+        if !narrow {
+            crate::groups::button(app, ui, t);
+            crate::projects::button(app, ui, t);
+        }
         group_panel_button(app, ui, ch);
     } else {
         share(app, ui);
     }
     // Memos are for workbooks and Markdown files: a SQL or text file has no button.
-    if crate::panes::memo_allowed(app) {
+    if !narrow && crate::panes::memo_allowed(app) {
         let shown = crate::panes::memos_shown(app);
         let __k = toggle_icon_button(ui, Icon::Comment, shown, "Comments", vec2(28.0, ch));
         control_keytip(app, ui, &__k, "comments");
@@ -208,12 +244,14 @@ fn right_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32) {
             crate::panes::toggle_memos(app);
         }
     }
-    theme_switch(app, ui, t);
+    if !narrow {
+        theme_switch(app, ui, t);
+    }
     let lang = app.ui.language;
     // Show or hide the ribbon's commands to give the sheet more room (Excel's Ctrl+F1);
     // the tabs stay, and clicking one shows its commands again. A document tab has no
     // ribbon to show.
-    if crate::doc_view::is_active(app) {
+    if narrow || crate::doc_view::is_active(app) {
         return;
     }
     let collapsed = app.ui.ribbon_collapsed;

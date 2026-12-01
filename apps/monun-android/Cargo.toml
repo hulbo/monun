@@ -45,12 +45,17 @@ apk_name = "monun"
 # A phone (arm64) and the emulator on a PC (x86_64).
 build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 
+# Android 15 draws an app targeting 35 or later under the status and navigation bars, and a
+# NativeActivity is told nothing of them (its content rectangle is the whole window); targeting 34
+# the system keeps the bars apart. Not for Google Play, which asks for the latest.
 [package.metadata.android.sdk]
 min_sdk_version = 26
-target_sdk_version = 35
+target_sdk_version = 34
 
 [package.metadata.android.application]
 label = "모눈"
+# No action bar: the app draws its own title bar, and an action bar's room would stay empty above it.
+theme = "@android:style/Theme.DeviceDefault.Light.NoActionBar"
 
 [package.metadata.android.application.activity]
 config_changes = "orientation|screenSize|screenLayout|keyboardHidden|uiMode"

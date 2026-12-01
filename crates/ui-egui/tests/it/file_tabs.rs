@@ -779,3 +779,38 @@ fn a_paragraph_links_to_another_file_in_the_margin_and_back_comes_back() {
     assert!(h.query_by_role_and_label(Role::Link, "orders.http").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_phones_title_bar_keeps_what_a_small_screen_needs() {
+    let made = |width: f32| {
+        let mut session = Session::new();
+        session.execute("file.new", json!({})).unwrap();
+        let mut app = crate::common::app(session);
+        app.use_file_tabs();
+        app.ui.group_panel = true;
+        let mut h = crate::common::builder().with_size(egui::vec2(width, 800.0)).build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h
+    };
+    let pc = made(1200.0);
+    for label in ["Undo list", "Dark Mode", "Comments", "Ribbon", "Undo", "Redo", "Search commands"] {
+        assert!(pc.query_by_label(label).is_some(), "a PC's window has {label}");
+    }
+    // A phone's: the undo list, the theme switch, the memos' button, Save and the ribbon's
+    // collapse button step aside, and the commands to read and move about stay in view.
+    let phone = made(420.0);
+    for label in ["Undo list", "Dark Mode", "Comments", "Ribbon"] {
+        assert!(phone.query_by_label(label).is_none(), "a phone's title bar leaves out {label}");
+    }
+    for label in ["Undo", "Redo", "Search commands", "More commands"] {
+        let node = phone.get_by_label(label);
+        assert!(node.rect().right() <= 420.0 && node.rect().left() >= 0.0, "{label} shows whole: {:?}", node.rect());
+    }
+}
