@@ -33,7 +33,8 @@ const FILE_MAX: u64 = 100 * 1024 * 1024;
 /// The largest listing read (a repository of some 100,000 files).
 const TREE_MAX: u64 = 50 * 1024 * 1024;
 
-/// The longest a listing or a file may take.
+/// The longest a listing or a file may take (read only where the `github` feature fetches).
+#[cfg(feature = "github")]
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How many files a search lists.

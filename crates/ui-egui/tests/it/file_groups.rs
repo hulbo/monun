@@ -86,6 +86,30 @@ fn a_new_group_starts_empty_and_switching_back_opens_its_files_again() {
 }
 
 #[test]
+fn a_file_gone_is_told_about_but_an_answers_pdf_copy_goes_quietly() {
+    let dir = folder("gone");
+    let mut h = harness(&[path(&dir, "a.xlsx")]);
+    let pdf_copy = monun_ui_egui::api_view::pdf::folder().join(format!("gone-{}.pdf", std::process::id()));
+    let elsewhere = path(&dir, "moved.md");
+    groups::switch(h.state_mut(), Target::New { name: "Reports".into(), take: false });
+    h.run_steps(3);
+    // The group left lists a PDF copy that is gone (kept a day) and a file moved away.
+    for files in [vec![pdf_copy.to_string_lossy().into_owned()], vec![pdf_copy.to_string_lossy().into_owned(), elsewhere.clone()]] {
+        let g = h.state_mut().ui.groups.iter_mut().find(|g| g.name == "Default group").unwrap();
+        g.files = files.clone();
+        groups::switch(h.state_mut(), Target::Group("Default group".into()));
+        h.run_steps(3);
+        let said = h.state().message.as_ref().map(|(_, text)| text.clone()).unwrap_or_default();
+        assert!(!said.contains("gone-"), "a PDF copy goes quietly: {said}");
+        assert_eq!(said.contains("moved.md"), files.len() == 2, "{said}");
+        h.state_mut().message = None;
+        groups::switch(h.state_mut(), Target::Group("Reports".into()));
+        h.run_steps(3);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn unsaved_files_are_asked_about_once_before_switching() {
     let dir = folder("unsaved");
     let mut h = harness(&[path(&dir, "a.xlsx")]);

@@ -11,6 +11,7 @@
 pub mod body;
 mod body_ui;
 pub mod http_file;
+pub mod pdf;
 pub mod send;
 
 use std::collections::HashMap;
@@ -168,11 +169,16 @@ struct Call {
     started: f64,
     slot: Option<Slot>,
     done: Option<Done>,
+    /// What a PDF it brings is called by, failing the answer's own name: the request's
+    /// ([`pdf::name_hint`]), else when it went.
+    hint: Option<String>,
+    sent: String,
 }
 
 impl Call {
     fn failed(index: usize, why: String) -> Call {
-        Call { index, started: crate::monotonic_ms(), slot: None, done: Some(Done { result: Err(why), ms: 0.0 }) }
+        let done = Some(Done { result: Err(why), ms: 0.0 });
+        Call { index, started: crate::monotonic_ms(), slot: None, done, hint: None, sent: String::new() }
     }
 }
 
@@ -194,6 +200,14 @@ struct Shown {
     /// What it says it is (else reads as).
     format: Format,
     cut: bool,
+    /// A PDF: shown by its size, to open or save ([`pdf`]).
+    pdf: Option<Pdf>,
+}
+
+/// An answer that is a PDF: the name it is kept by and its bytes.
+struct Pdf {
+    name: String,
+    bytes: Vec<u8>,
 }
 
 impl Shown {
@@ -262,6 +276,10 @@ enum Act {
     /// A folder's variable chosen to read: each variable of its name (folder and place), and
     /// whether it is read now (the one chosen; the others kept unread).
     UseVar(String, Vec<(u64, usize, bool)>),
+    /// The answer's PDF opened with the system's PDF program.
+    OpenPdf,
+    /// The answer's PDF saved where Save As says.
+    SavePdf,
 }
 
 /// Puts `(name, value)` in `list`, over one of that name (`ci`: regardless of case).
@@ -409,7 +427,8 @@ fn poll(app: &mut SheetApp, uid: u64, ctx: &egui::Context) {
     match taken {
         Some((result, ms)) => {
             call.slot = None;
-            call.done = Some(Done { result: result.map(shown), ms });
+            let named = (call.hint.as_deref(), call.sent.as_str());
+            call.done = Some(Done { result: result.map(|a| shown(a, named)), ms });
         }
         // The time on the way counts up.
         None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
@@ -417,14 +436,32 @@ fn poll(app: &mut SheetApp, uid: u64, ctx: &egui::Context) {
 }
 
 /// An answer's body as text: decoded (UTF-8, or the Korean code page an older server answers
-/// in), JSON laid out.
-fn shown(a: Answer) -> Shown {
+/// in), JSON laid out. A PDF shows as its size, kept by the name `named` gives (its request's,
+/// when it was sent) failing its own.
+fn shown(a: Answer, named: (Option<&str>, &str)) -> Shown {
+    if !a.cut && pdf::is_pdf(&a.headers, &a.body) {
+        let name = pdf::file_name(&a.headers, named.0, named.1);
+        let (size, raw) = (a.body.len(), format!("PDF · {}", size_text(a.body.len())));
+        let pdf = Some(Pdf { name, bytes: a.body });
+        return Shown {
+            status: a.status,
+            reason: a.reason,
+            headers: a.headers,
+            size,
+            raw,
+            json: None,
+            xml: None,
+            format: Format::Text,
+            cut: false,
+            pdf,
+        };
+    }
     let content_type = a.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
     let binary = a.body.iter().take(4096).any(|b| *b == 0);
     let raw = if binary { format!("({} bytes)", a.body.len()) } else { monun_engine::docs::decode_text_file(&a.body).0 };
     let (json, xml) = if binary { (None, None) } else { (http_file::pretty_json(&raw), http_file::pretty_xml(&raw)) };
     let format = if binary { Format::Text } else { Format::of(&content_type, &raw) };
-    Shown { status: a.status, reason: a.reason, headers: a.headers, size: a.body.len(), raw, json, xml, format, cut: a.cut }
+    Shown { status: a.status, reason: a.reason, headers: a.headers, size: a.body.len(), raw, json, xml, format, cut: a.cut, pdf: None }
 }
 
 /// `n` bytes as `512 B`, `1.2 KB`, `3.4 MB`.
@@ -458,6 +495,7 @@ fn send_now(app: &mut SheetApp, (uid, index): (u64, usize), ready: &Ready, ctx: 
         return;
     }
     let slot: Slot = Arc::new(Mutex::new(None));
+    let (hint, sent) = (pdf::name_hint(&ready.out.body), pdf::stamp());
     let (left, waker, out) = (slot.clone(), ctx.clone(), ready.out.clone());
     let spawned = std::thread::Builder::new().name("monun-api".into()).spawn(move || {
         let start = crate::monotonic_ms();
@@ -469,7 +507,7 @@ fn send_now(app: &mut SheetApp, (uid, index): (u64, usize), ready: &Ready, ctx: 
         waker.request_repaint();
     });
     tab.call = Some(match spawned {
-        Ok(_) => Call { index, started: crate::monotonic_ms(), slot: Some(slot), done: None },
+        Ok(_) => Call { index, started: crate::monotonic_ms(), slot: Some(slot), done: None, hint, sent },
         Err(e) => Call::failed(index, e.to_string()),
     });
 }
@@ -677,6 +715,8 @@ fn finish(app: &mut SheetApp, uid: u64, (text, edited): (&str, Option<(String, u
                 }
                 crate::groups::persist(app);
             }
+            Act::OpenPdf => open_pdf(app, uid),
+            Act::SavePdf => save_pdf(app, uid),
             Act::Pick(i) => {
                 let tab = app.api.tabs.entry(uid).or_default();
                 tab.request = i;
@@ -1495,6 +1535,10 @@ fn answer(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // A PDF isn't text to copy or lay out: its body offers to open or save it.
+            if shown.pdf.is_some() {
+                return;
+            }
             if crate::widgets::icon_button(ui, Icon::Copy, t.text_dim, lang.tr("Copy the answer"), vec2(24.0, 22.0)).clicked() {
                 ui.ctx().copy_text(text.to_string());
             }
@@ -1519,6 +1563,7 @@ fn answer(
     });
     ui.add_space(4.0);
     match view {
+        AnswerView::Body if shown.pdf.is_some() => pdf_body(ui, shown, (lang, t), acts),
         AnswerView::Body => code_view(ui, (uid, t), text, format.lang(), look.wrap, lang),
         AnswerView::Headers => {
             egui::ScrollArea::both().id_salt(("monun.api.answer_headers", uid)).auto_shrink([false, false]).show(ui, |ui| {
@@ -1531,6 +1576,78 @@ fn answer(
                 });
             });
         }
+    }
+}
+
+/// An answer that is a PDF: not its bytes as text but what it is, its size and the name it is
+/// kept by, with Open PDF (the system's PDF program) and Save As.
+fn pdf_body(ui: &mut Ui, shown: &Shown, (lang, t): (crate::i18n::Language, &Tokens), acts: &mut Vec<Act>) {
+    let Some(pdf) = &shown.pdf else { return };
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, Icon::Pdf, t.accent);
+        ui.label(RichText::new(&shown.raw).font(theme::ui_bold(14.0)).color(t.text));
+    });
+    ui.add(egui::Label::new(RichText::new(&pdf.name).color(t.text_dim)).selectable(true));
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let open = egui::Button::new(RichText::new(lang.tr("Open PDF")).color(t.on_accent).strong()).fill(t.accent);
+        if ui.add(open).on_hover_text(lang.tr("Opens it with the PDF program of this PC")).clicked() {
+            acts.push(Act::OpenPdf);
+        }
+        if ui.button(lang.tr("Save As…")).clicked() {
+            acts.push(Act::SavePdf);
+        }
+    });
+}
+
+/// The PDF the answer of `uid` brought, with the name it is kept by.
+fn answer_pdf(app: &SheetApp, uid: u64) -> Option<(String, Vec<u8>)> {
+    let call = app.api.tabs.get(&uid)?.call.as_ref()?;
+    let pdf = call.done.as_ref()?.result.as_ref().ok()?.pdf.as_ref()?;
+    Some((pdf.name.clone(), pdf.bytes.clone()))
+}
+
+/// Open PDF: the answer's PDF copied into [`pdf::folder`] and opened there by the system's PDF
+/// program (the host's [`crate::Services::open_file`]).
+fn open_pdf(app: &mut SheetApp, uid: u64) {
+    let Some((name, bytes)) = answer_pdf(app, uid) else { return };
+    let lang = app.ui.language;
+    if app.services.open_file.is_none() {
+        // A host without a PDF program to hand it to (the web app's browser downloads it).
+        match &app.services.download {
+            Some(download) => download(&name, &bytes),
+            None => app.alert(lang.tr("This app can't open a PDF with another program.").to_string()),
+        }
+        return;
+    }
+    match pdf::temp_copy(&name, &bytes) {
+        Ok(path) => {
+            if let Some(open) = &app.services.open_file {
+                open(&path.to_string_lossy());
+            }
+            let note = lang.tr("Opening {name}…").replace("{name}", &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name));
+            app.toast = Some((note, crate::now_ms()));
+        }
+        Err(e) => app.alert(format!("{}\n{e}", lang.tr("The PDF couldn't be written to open it."))),
+    }
+}
+
+/// Save As for the answer's PDF: where the save dialog says, its name offered.
+fn save_pdf(app: &mut SheetApp, uid: u64) {
+    let Some((name, bytes)) = answer_pdf(app, uid) else { return };
+    let lang = app.ui.language;
+    let Some(pick) = &app.services.pick_save else {
+        if let Some(download) = &app.services.download {
+            download(&name, &bytes);
+        }
+        return;
+    };
+    let Some(path) = pick(&name) else { return };
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => app.toast = Some((format!("{} {path}", lang.tr("Saved:")), crate::now_ms())),
+        Err(e) => app.alert(format!("{}\n{path}: {e}", lang.tr("The PDF couldn't be saved."))),
     }
 }
 

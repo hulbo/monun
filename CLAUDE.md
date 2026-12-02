@@ -84,7 +84,9 @@ and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROI
   (`Draft::set`), so Save, Undo and AutoRecover are a text file's. `{{Name}}` reads the group folders'
   variables (`group_folders::Folder::vars`, the innermost first), the file's and the request's own
   `@Name = value`; the folders' headers go too. `send.rs` sends on a thread with `ureq` (rustls,
-  certificates by Windows' store through the platform verifier; `=3.5.1`, the version WordCraft's
+  certificates by Windows' store through the platform verifier; an answer that is a PDF shows its
+  size and opens through `Services::open_file` (`api_view::pdf`: the desktop opens only the PDFs in
+  `pdf::folder`, `%TEMP%\monun-pdf`); `=3.5.1`, the version WordCraft's
   font store builds).
 - GitHub viewer (the Android app's start page): `crates/ui-egui/src/github.rs` (feature `github`,
   `SheetApp::github`, `None` on the desktop). It lists a repository with `git/trees`, fetches a file

@@ -46,6 +46,12 @@ fn serve_once(answer: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) 
 
 /// A server on this PC answering one request with `answer` of `content_type`.
 fn serve(content_type: &'static str, answer: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    serve_raw(format!("Content-Type: {content_type}\r\n"), answer.as_bytes().to_vec())
+}
+
+/// A server on this PC answering one request with `body` after the header lines `head` (each
+/// ending in `\r\n`); the request comes back whole.
+fn serve_raw(head: String, body: Vec<u8>) -> (u16, std::sync::mpsc::Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -69,7 +75,8 @@ fn serve(content_type: &'static str, answer: &'static str) -> (u16, std::sync::m
             }
         }
         let _ = tx.send(String::from_utf8_lossy(&got).into_owned());
-        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        let _ = write!(s, "HTTP/1.1 200 OK\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = s.write_all(&body);
     });
     (port, rx)
 }
@@ -134,6 +141,50 @@ fn a_request_goes_with_its_folders_values_and_its_answer_shows() {
     // The JSON laid out, in its own order.
     assert!(h.query_by_label("{\n    \"ok\": true,\n    \"n\": 1\n}").is_some());
     assert_eq!(draft(&h), text, "sending writes nothing");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_pdf_answer_shows_its_size_and_opens_or_saves_by_the_name_the_request_gives() {
+    // A report server's answer: a PDF sent as a download, named by the request's form.
+    const PDF: &[u8] = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n";
+    let (port, got) = serve_raw("Content-Type: application/octet-stream\r\n".into(), PDF.to_vec());
+    let text = format!(
+        "### Receipt\nPOST http://127.0.0.1:{port}/export\nContent-Type: application/x-www-form-urlencoded\n\nreport=receipt.rpt\n&exportFileName=receipt%20A01\n&data={{\"n\":1}}\n"
+    );
+    let path = file("pdf", "report.http", &text);
+    let saved_to = std::env::temp_dir().join(format!("monun-api-{}-pdf", std::process::id())).join("kept.pdf");
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let offered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (o, f, to) = (opened.clone(), offered.clone(), saved_to.to_string_lossy().into_owned());
+    let mut h = harness(&path, move |app| {
+        app.services.open_file = Some(Box::new(move |p: &str| o.lock().unwrap().push(p.to_string())));
+        app.services.pick_save = Some(Box::new(move |name: &str| {
+            f.lock().unwrap().push(name.to_string());
+            Some(to.clone())
+        }));
+    });
+    send_and_wait(&mut h, "200 OK");
+    let request = got.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(request.contains("exportFileName=receipt%20A01"), "{request}");
+    // Its size and name, not its bytes as text.
+    assert!(h.query_by_label(&format!("PDF · {} B", PDF.len())).is_some());
+    assert!(h.query_by_label("receipt A01.pdf").is_some());
+    assert!(h.query_by_label("Copy the answer").is_none(), "nothing to copy as text");
+    // Open PDF: a copy in the PDFs' folder, handed to the PDF program.
+    h.get_by_label("Open PDF").click();
+    h.run_steps(2);
+    let copy = monun_ui_egui::api_view::pdf::folder().join("receipt A01.pdf");
+    assert_eq!(*opened.lock().unwrap(), [copy.to_string_lossy().into_owned()]);
+    assert_eq!(std::fs::read(&copy).unwrap(), PDF);
+    // Save As offers its name and writes it where asked.
+    h.get_by_label("Save As…").click();
+    h.run_steps(2);
+    assert_eq!(*offered.lock().unwrap(), ["receipt A01.pdf"]);
+    assert_eq!(std::fs::read(&saved_to).unwrap(), PDF);
+    assert!(h.state().message.is_none());
+    let _ = std::fs::remove_file(copy);
+    let _ = std::fs::remove_file(saved_to);
     let _ = std::fs::remove_file(&path);
 }
 

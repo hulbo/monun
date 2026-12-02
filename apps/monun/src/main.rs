@@ -391,6 +391,7 @@ fn services() -> Services {
             dialog.save_file().and_then(|p| p.to_str().map(str::to_string))
         })),
         open_url: Some(Box::new(|url: &str| open_with_system(url))),
+        open_file: Some(Box::new(|path: &str| open_written(path))),
         printers: Some(print::discover()),
         print_native: Some(print::submit()),
         ..Default::default()
@@ -415,6 +416,28 @@ fn open_with_system(target: &str) {
     };
     if let Err(e) = std::process::Command::new(cmd).arg(target).spawn() {
         log::warn!("{cmd} {target}: {e}");
+    }
+}
+
+/// Opens a PDF 모눈 wrote itself (an API answer's, right in its folder of them) with the system's
+/// PDF program. Any other path is refused: nothing a file or a page names is ever run.
+fn open_written(path: &str) {
+    let p = std::path::Path::new(path);
+    let ours = p.parent() == Some(monun_ui_egui::api_view::pdf::folder().as_path());
+    let pdf = p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if !(ours && pdf && p.is_file()) {
+        log::warn!("refused to open {path:?}: only the API answers' PDFs are opened");
+        return;
+    }
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(e) = std::process::Command::new(cmd).arg(p).spawn() {
+        log::warn!("{cmd} {path}: {e}");
     }
 }
 
