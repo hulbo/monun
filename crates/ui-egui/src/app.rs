@@ -87,6 +87,7 @@ impl SheetApp {
             parked: HashMap::new(),
             native_windows: false,
             window_icon: None,
+            window_title: None,
             files_checked: f64::NEG_INFINITY,
             changes_told: Default::default(),
             side_drag: None,
@@ -211,19 +212,15 @@ impl SheetApp {
         if self.native_windows {
             return;
         }
-        let Some(d) = self.session.active() else {
+        let title = match self.session.active() {
             // The start page: the app's own name.
-            let title = self.ui.language.tr("Monun").to_string();
-            if self.grid.last_title.as_deref() != Some(title.as_str()) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-                self.grid.last_title = Some(title);
-            }
-            return;
+            None => self.ui.language.tr("Monun").to_string(),
+            Some(d) if d.is_dirty() => self.ui.language.tr("{title} — Edited").replace("{title}", &d.display_title()),
+            Some(d) => d.display_title(),
         };
-        let title = if d.is_dirty() { self.ui.language.tr("{title} — Edited").replace("{title}", &d.display_title()) } else { d.display_title() };
-        if self.grid.last_title.as_deref() != Some(title.as_str()) {
+        if self.window_title.as_deref() != Some(title.as_str()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.grid.last_title = Some(title);
+            self.window_title = Some(title);
         }
     }
 

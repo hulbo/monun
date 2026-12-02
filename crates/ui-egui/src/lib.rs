@@ -472,6 +472,11 @@ pub struct SheetApp {
     pub native_windows: bool,
     /// The app's icon, for windows it opens of its own (a diagram's).
     pub window_icon: Option<std::sync::Arc<egui::IconData>>,
+    /// The title last given to the app's window. The window is one for every file, so this is the
+    /// app's, not a file window's interface state ([`WindowUi`], swapped in as a file comes to the
+    /// front): kept there, a file back in front still held the title it had been given before, and
+    /// the window kept the name of the file that had been in front.
+    window_title: Option<String>,
     /// When the open text files were last checked for another program's changes (monotonic ms),
     /// and the changes already told of, by document, that wait for an answer.
     pub(crate) files_checked: f64,
