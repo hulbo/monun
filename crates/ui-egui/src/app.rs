@@ -100,6 +100,8 @@ impl SheetApp {
             folder_pending: Default::default(),
             doc_paths: Default::default(),
             api: Default::default(),
+            field_menu: None,
+            field_events: Vec::new(),
             github: None,
             update: Default::default(),
             project_loaded: None,
@@ -256,6 +258,7 @@ impl SheetApp {
         // A script may have switched windows since the last frame.
         self.follow_active_window();
         text_box::before_ui(self, &ctx);
+        crate::field_menu::before_ui(self, &ctx);
         // Web tabs' pages, hidden until the tab in front is drawn: which the window shows, and
         // an HTML file changed on disk.
         if ctx.viewport_id() == egui::ViewportId::ROOT {
@@ -336,6 +339,7 @@ impl SheetApp {
         macro_ui::question_box(self, &ctx);
         widgets::message_box(self, &ctx);
         widgets::toast(self, &ctx);
+        crate::field_menu::show(self, &ctx);
         // Requests are admitted in `logic`, for the root viewport, so only its pass issues them.
         if ctx.viewport_id() == egui::ViewportId::ROOT {
             control::issue_screenshots(self, &ctx);

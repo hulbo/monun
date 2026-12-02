@@ -109,7 +109,12 @@ mod tests {
     #[test]
     fn without_a_shortcut_the_clipboard_is_never_read() {
         let mut events = vec![key(Key::V, false, Modifiers::COMMAND), Event::Text("x".into())];
-        translate(&mut events, || unreachable!("read only for a paste"));
+        let mut read = false;
+        translate(&mut events, || {
+            read = true;
+            None
+        });
+        assert!(!read, "read only for a paste");
         assert_eq!(events.len(), 2);
     }
 }

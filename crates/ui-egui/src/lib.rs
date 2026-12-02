@@ -21,6 +21,7 @@ pub mod doc_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod doc_windows;
 pub mod editor;
+mod field_menu;
 pub mod file_history;
 pub mod file_tabs;
 mod find_file;
@@ -504,6 +505,10 @@ pub struct SheetApp {
     pub(crate) doc_paths: std::collections::HashMap<u64, Option<String>>,
     /// The API request tabs: what each shows and the request each has on its way ([`api_view`]).
     pub(crate) api: api_view::State,
+    /// A text field's long-press menu on a touch screen, and what its choice gives the field on
+    /// the next frame ([`field_menu`]).
+    pub(crate) field_menu: Option<field_menu::Menu>,
+    pub(crate) field_events: Vec<egui::Event>,
     /// A GitHub repository's files to read, in the start page's place (the Android app's; `None`
     /// elsewhere) ([`github`]).
     pub github: Option<github::State>,
