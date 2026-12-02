@@ -68,15 +68,40 @@ Remove-Item Env:ANDROID_SDK_ROOT -ErrorAction SilentlyContinue
 "SDK: $sdk"
 "JDK: $jdk"
 
-$sdkmanager = Join-Path $sdk 'cmdline-tools\latest\bin\sdkmanager.bat'
+# rustup이 막 설치돼 이 창의 PATH에 아직 없을 때
+$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $cargoBin 'cargo.exe'))) {
+    $env:Path = "$cargoBin;$env:Path"
+}
+
+# Command-line Tools 20 이후에는 sdkmanager 대신 Android CLI(android.exe)를 씁니다. 패키지 이름도
+# 'ndk;버전'이 아니라 'ndk/버전'입니다. 옛 Command-line Tools면 sdkmanager를 그대로 씁니다.
+$clt = Join-Path $sdk 'cmdline-tools\latest\bin'
+$androidCli = Join-Path $clt 'android.exe'
+$sdkmanager = Join-Path $clt 'sdkmanager.bat'
 if ($Setup) {
-    if (-not (Test-Path $sdkmanager)) {
+    if (-not (Test-Path $androidCli) -and -not (Test-Path $sdkmanager)) {
         throw "SDK Command-line Tools가 없습니다. Android Studio › Settings › Languages & Frameworks › Android SDK › SDK Tools에서 'Android SDK Command-line Tools (latest)'를 켜고 Apply를 누르세요."
     }
-    "SDK 구성 요소를 설치합니다(NDK는 약 1GB)…"
-    & $sdkmanager "--sdk_root=$sdk" --install "ndk;$ndkVersion" 'platforms;android-34' 'platform-tools' 'build-tools;35.0.0'
-    if ($LASTEXITCODE -ne 0) {
-        throw "SDK 구성 요소를 설치하지 못했습니다. 라이선스 동의가 필요하면 사용자가 직접 `"$sdkmanager`" --licenses 를 실행해 동의한 뒤 다시 실행하세요."
+    # 이미 있는 것은 건너뜁니다(adb가 돌고 있으면 platform-tools를 덮어쓰지 못합니다).
+    $packages = @(
+        @{ Dir = "ndk\$ndkVersion"; Old = "ndk;$ndkVersion"; New = "ndk/$ndkVersion" },
+        @{ Dir = 'platforms\android-34'; Old = 'platforms;android-34'; New = 'platforms/android-34' },
+        @{ Dir = 'platform-tools\adb.exe'; Old = 'platform-tools'; New = 'platform-tools' },
+        @{ Dir = 'build-tools\35.0.0'; Old = 'build-tools;35.0.0'; New = 'build-tools/35.0.0' }
+    ) | Where-Object { -not (Test-Path (Join-Path $sdk $_.Dir)) }
+    if ($packages) {
+        "SDK 구성 요소를 설치합니다(NDK는 약 1GB)…"
+        if (Test-Path $androidCli) {
+            & $androidCli "--sdk=$sdk" sdk install @($packages | ForEach-Object New)
+            $licenseHint = '오류 메시지를 보세요'
+        } else {
+            & $sdkmanager "--sdk_root=$sdk" --install @($packages | ForEach-Object Old)
+            $licenseHint = "라이선스 동의가 필요하면 사용자가 직접 `"$sdkmanager`" --licenses 를 실행해 동의한 뒤 다시 실행하세요"
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "SDK 구성 요소를 설치하지 못했습니다. $licenseHint."
+        }
     }
     rustup target add aarch64-linux-android x86_64-linux-android
     if (-not (Get-Command cargo-apk -ErrorAction SilentlyContinue)) {

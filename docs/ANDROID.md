@@ -48,9 +48,13 @@ Claude가 지킬 것:
 pwsh C:\Project\monun\scripts\android.ps1 -Setup -NoInstall
 ```
 
-라이선스 동의를 묻고 멈추면, 사용자가 직접
+Command-line Tools 20 이후(`cmdline-tools\latest\bin\android.exe`가 있음)에는 sdkmanager 대신 Android
+CLI(`android sdk install ndk/<버전>` 꼴)로 설치합니다. 이때는 따로 라이선스 동의를 묻지 않고 약관 주소만
+보여 줍니다. 옛 Command-line Tools에서 라이선스 동의를 묻고 멈추면, 사용자가 직접
 `%LOCALAPPDATA%\Android\Sdk\cmdline-tools\latest\bin\sdkmanager.bat --licenses`를 실행해 동의한 뒤 다시
-실행합니다.
+실행합니다. 이미 있는 구성 요소는 건너뜁니다.
+
+방금 설치한 Rust가 그 창의 PATH에 아직 없어도 스크립트가 `%USERPROFILE%\.cargo\bin`을 찾아 씁니다.
 
 ## 2. 폰 준비 (처음 한 번, 사용자가 직접)
 
