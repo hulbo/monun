@@ -129,12 +129,20 @@ fn tucked(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
     let zone = Rect::from_min_size(pos2(x, top), HANDLE);
     // The files' scroll bars start below it (also while the panel is out, so they don't jump).
     app.group_handle = Some(zone);
+    // A finger leaves no pointer behind once lifted: a panel a finger opened or touched stays out
+    // until a press elsewhere, Escape, or a file picked in it ([`tuck_after_pick`]).
+    let touched = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
     let Some(since) = app.group_peek else {
         if handle(&ctx, t, zone, name) {
             app.group_peek = Some(now);
+            ctx.data_mut(|d| d.insert_temp(touch_id(), touched));
         }
         return;
     };
+    if touched {
+        ctx.data_mut(|d| d.insert_temp(touch_id(), true));
+    }
+    let by_touch = ctx.data(|d| d.get_temp::<bool>(touch_id())).unwrap_or(false);
     let panel = slid_out(app, ui, t, files, left);
     // Pinned (or tucked away again) in the panel.
     if !app.ui.group_tucked {
@@ -148,12 +156,27 @@ fn tucked(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
     let pressed_away = !on && ctx.input(|i| i.pointer.any_pressed());
     if pressed_away || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         app.group_peek = None;
-    } else if on || busy {
+        ctx.data_mut(|d| d.remove::<bool>(touch_id()));
+    } else if on || busy || by_touch {
         app.group_peek = Some(now);
     } else if now - since > LINGER {
         app.group_peek = None;
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(LINGER));
+    }
+}
+
+/// Where the slid-out group panel remembers that a finger opened or touched it ([`tucked`]).
+fn touch_id() -> egui::Id {
+    egui::Id::unique("monun.group_peek.touch")
+}
+
+/// A file picked in the slid-out group panel: one a finger opened goes back, so the file shows
+/// (a mouse's goes back as the pointer leaves it).
+pub(crate) fn tuck_after_pick(app: &mut SheetApp, ctx: &egui::Context) {
+    if app.group_peek.is_some() && ctx.data(|d| d.get_temp::<bool>(touch_id())).unwrap_or(false) {
+        app.group_peek = None;
+        ctx.data_mut(|d| d.remove::<bool>(touch_id()));
     }
 }
 

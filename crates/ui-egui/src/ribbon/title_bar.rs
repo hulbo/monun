@@ -236,6 +236,10 @@ fn right_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32) {
         if !narrow {
             crate::groups::button(app, ui, t);
             crate::projects::button(app, ui, t);
+        } else if app.github.is_some() && app.ui.root.is_some() {
+            // A phone reading a repository: its projects are picked here (their groups are in the
+            // group panel).
+            crate::projects::button(app, ui, t);
         }
         group_panel_button(app, ui, ch);
     } else {

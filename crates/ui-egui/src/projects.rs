@@ -467,6 +467,10 @@ pub(crate) fn at_start(app: &mut SheetApp) {
 /// adding a file), that version is taken, but for the group in use's files: its tabs here, with the
 /// files added to it outside opening as tabs ([`merged`]).
 pub(crate) fn save_current(app: &mut SheetApp) {
+    // A repository's projects (the Android app's) are only read: their copies are never written.
+    if app.github.is_some() {
+        return;
+    }
     let Some(loaded) = app.project_loaded.clone() else { return };
     if app.ui.project.as_deref() != Some(loaded.name.as_str()) {
         return;
@@ -562,7 +566,8 @@ fn set_seen(app: &mut SheetApp, seen: Option<String>) {
 /// Each frame: the project file looked at every few seconds, and when it changed (a script adding a
 /// file to a group, a git pull) taken in at once, so a group opened next opens with it.
 pub(crate) fn watch(app: &mut SheetApp) {
-    if app.groups_frozen || app.ui.project.is_none() {
+    // A repository's projects are read again as they are fetched again ([`crate::github`]).
+    if app.groups_frozen || app.ui.project.is_none() || app.github.is_some() {
         return;
     }
     let now = crate::monotonic_ms();
@@ -868,6 +873,20 @@ fn menu(app: &mut SheetApp, ui: &mut Ui) {
         if ui.add(egui::Button::selectable(on, p)).clicked() && !on {
             chosen = Some(Some(p.clone()));
         }
+    }
+    // A repository's projects (the Android app's): picked here, made and changed on a PC.
+    if app.github.is_some() {
+        let note = if projects.is_empty() {
+            "The repository has no projects: they are made in Monun on a PC whose working root folder is the repository."
+        } else {
+            "The repository's projects are only read here: they are changed on a PC."
+        };
+        ui.label(egui::RichText::new(lang.tr(note)).small().weak());
+        if let Some(choice) = chosen {
+            ui.close();
+            groups::switch(app, Target::Project(choice));
+        }
+        return;
     }
     if app.ui.root.is_none() {
         ui.label(egui::RichText::new(lang.tr("Choose a working root folder to keep projects in it.")).small().weak());

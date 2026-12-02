@@ -221,6 +221,11 @@ pub(crate) fn sync(app: &mut SheetApp) {
         // The quit was cancelled.
         app.groups_frozen = false;
     }
+    // A repository's project (the Android app's) is only read: its groups keep their files, open
+    // or not.
+    if crate::github::repo_project(app) {
+        return;
+    }
     if !app.project_arrivals.is_empty() {
         open_arrivals(app);
     }
@@ -258,6 +263,10 @@ pub fn restore(app: &mut SheetApp) {
 /// can't be opened (moved, deleted, password-protected, on another PC) is taken out of the group
 /// (the group follows its tabs, a project of the root's too) and named in a message.
 fn open_group(app: &mut SheetApp, g: &FileGroup) {
+    // A repository's project's files open one by one as they are tapped, each fetched first.
+    if crate::github::repo_project(app) {
+        return;
+    }
     let mut missing = Vec::new();
     for path in &g.files {
         if app.session.documents().iter().any(|d| d.path.as_deref() == Some(path.as_str())) {
@@ -274,7 +283,10 @@ fn open_group(app: &mut SheetApp, g: &FileGroup) {
     }
     app.follow_active_window();
     app.after_engine();
-    tell_missing(app, &missing);
+    // On Android (copies of a repository's files) a copy gone is simply listed no more.
+    if app.github.is_none() {
+        tell_missing(app, &missing);
+    }
 }
 
 /// Says which of a group's files could not be opened (and so were taken out of it).
@@ -758,6 +770,9 @@ struct Rows<'a> {
     lang: crate::i18n::Language,
     width: f32,
     order: FileOrder,
+    /// The groups are a repository's project's ([`crate::github::repo_project`]): only read, so
+    /// nothing is offered that would change them (renaming, folders, moving files, taking one out).
+    fixed: bool,
 }
 
 /// How far a folder's rows stand in from those of the folder (or group) it sits in.
@@ -832,6 +847,9 @@ struct Item {
     dirty: bool,
     /// The folder it sits in; `None` at the group's top.
     folder: Option<u64>,
+    /// It can't be opened here: a file of a repository's project the repository doesn't have (on
+    /// a PC's disk), on Android ([`crate::github::available`]).
+    unavailable: bool,
 }
 
 /// The files of the group in use (`g`), from its windows as listed.
@@ -848,13 +866,15 @@ fn items_in_use(app: &SheetApp, g: &FileGroup, listed: &[OpenFile]) -> Vec<Item>
                 Some(p) => g.folder_of(p),
                 None => app.folder_pending.get(&f.doc).copied().filter(|id| g.folder(*id).is_some()),
             },
+            unavailable: false,
         })
         .collect()
 }
 
-/// The files another group keeps, in the order the panel lists them.
-fn items_kept(g: &FileGroup, order: FileOrder) -> Vec<Item> {
-    ordered_files(&g.files, order)
+/// The files `files` a group keeps without their windows (another group's, or the files of a
+/// repository's project not open), in the order the panel lists them.
+fn items_kept(g: &FileGroup, files: &[String], order: FileOrder) -> Vec<Item> {
+    ordered_files(files, order)
         .into_iter()
         .map(|path| Item {
             title: file_name(&path).to_string(),
@@ -863,8 +883,27 @@ fn items_kept(g: &FileGroup, order: FileOrder) -> Vec<Item> {
             dirty: false,
             folder: g.folder_of(&path),
             file: FileRef { window: None, doc: None, path: Some(path) },
+            unavailable: false,
         })
         .collect()
+}
+
+/// A group's rows: of the group in use its windows (and, a repository's project's, its files not
+/// open after them), else the files it keeps. On Android a file kept that the repository doesn't
+/// have is marked so.
+fn items_of(app: &SheetApp, g: &FileGroup, (on, fixed): (bool, bool), listed: &[OpenFile]) -> Vec<Item> {
+    let order = app.ui.file_order;
+    let mut items = if on { items_in_use(app, g, listed) } else { items_kept(g, &g.files, order) };
+    if on && fixed {
+        let rest: Vec<String> = g.files.iter().filter(|f| !listed.iter().any(|o| o.path.as_ref() == Some(*f))).cloned().collect();
+        items.extend(items_kept(g, &rest, order));
+    }
+    if app.github.is_some() {
+        for it in items.iter_mut().filter(|it| it.file.window.is_none()) {
+            it.unavailable = it.file.path.as_deref().is_some_and(|p| !crate::github::available(app, p));
+        }
+    }
+    items
 }
 
 /// What a row of a group's tree stands for.
@@ -990,31 +1029,34 @@ fn level(tree: &mut Tree, ui: &mut Ui, parent: Option<u64>, depth: usize) {
         }
         let lang = rows.lang;
         let mut asked = None;
-        resp.context_menu(|ui| {
-            ui.set_min_width(180.0);
-            if tree.on && ui.button(lang.tr("New API Request")).clicked() {
-                asked = Some(PanelAction::NewRequest(f.id));
-            }
-            if tree.on && ui.button(lang.tr("New Other File…")).clicked() {
-                asked = Some(PanelAction::NewFile(f.id));
-            }
-            if ui.button(lang.tr("New Folder…")).clicked() {
-                asked = Some(PanelAction::Dialog("newFolder", json!({"group": g.name, "parent": f.id})));
-            }
-            if ui.button(lang.tr("Rename Folder…")).clicked() {
-                asked = Some(PanelAction::Dialog("renameFolder", json!({"group": g.name, "id": f.id, "name": f.name})));
-            }
-            if let Some(crate::group_folders::MoveTo::Folder(to)) = crate::group_folders::move_menu(ui, g, lang, &[f.parent], Some(f.id)) {
-                asked = Some(PanelAction::MoveFolder { group: g.name.clone(), id: f.id, to });
-            }
-            ui.separator();
-            if ui.button(lang.tr("Folder Settings…")).on_hover_text(lang.tr("Variables and headers of the API requests in it")).clicked() {
-                asked = Some(PanelAction::Dialog("folderSettings", json!({"group": g.name, "id": f.id})));
-            }
-            if ui.button(lang.tr("Delete Folder…")).clicked() {
-                asked = Some(PanelAction::Dialog("deleteFolder", json!({"group": g.name, "id": f.id})));
-            }
-        });
+        // A repository's project's folders are only read: no menu to change them.
+        if !rows.fixed {
+            resp.context_menu(|ui| {
+                ui.set_min_width(180.0);
+                if tree.on && ui.button(lang.tr("New API Request")).clicked() {
+                    asked = Some(PanelAction::NewRequest(f.id));
+                }
+                if tree.on && ui.button(lang.tr("New Other File…")).clicked() {
+                    asked = Some(PanelAction::NewFile(f.id));
+                }
+                if ui.button(lang.tr("New Folder…")).clicked() {
+                    asked = Some(PanelAction::Dialog("newFolder", json!({"group": g.name, "parent": f.id})));
+                }
+                if ui.button(lang.tr("Rename Folder…")).clicked() {
+                    asked = Some(PanelAction::Dialog("renameFolder", json!({"group": g.name, "id": f.id, "name": f.name})));
+                }
+                if let Some(crate::group_folders::MoveTo::Folder(to)) = crate::group_folders::move_menu(ui, g, lang, &[f.parent], Some(f.id)) {
+                    asked = Some(PanelAction::MoveFolder { group: g.name.clone(), id: f.id, to });
+                }
+                ui.separator();
+                if ui.button(lang.tr("Folder Settings…")).on_hover_text(lang.tr("Variables and headers of the API requests in it")).clicked() {
+                    asked = Some(PanelAction::Dialog("folderSettings", json!({"group": g.name, "id": f.id})));
+                }
+                if ui.button(lang.tr("Delete Folder…")).clicked() {
+                    asked = Some(PanelAction::Dialog("deleteFolder", json!({"group": g.name, "id": f.id})));
+                }
+            });
+        }
         if asked.is_some() {
             tree.action = asked;
         }
@@ -1035,6 +1077,10 @@ fn level(tree: &mut Tree, ui: &mut Ui, parent: Option<u64>, depth: usize) {
 /// button takes it out of the group or moves it to a folder. A file with unsaved changes has a dot
 /// in its ✕'s place.
 fn item_row(tree: &mut Tree, ui: &mut Ui, k: usize, item: &Item, depth: usize) {
+    if item.unavailable {
+        unavailable_row(ui, tree.rows, item, depth);
+        return;
+    }
     let (g, rows, on) = (tree.g, tree.rows, tree.on);
     let (t, lang) = (rows.t, rows.lang);
     let ink = if item.front {
@@ -1053,7 +1099,8 @@ fn item_row(tree: &mut Tree, ui: &mut Ui, k: usize, item: &Item, depth: usize) {
     if (resp.drag_started() || resp.secondary_clicked()) && !picked {
         tree.picks.files.clear();
     }
-    if resp.dragged() || resp.drag_stopped() {
+    // A repository's project's files stay where it has them.
+    if !rows.fixed && (resp.dragged() || resp.drag_stopped()) {
         tree.moving = Some((k, resp.drag_stopped()));
     }
     // Shift and Ctrl pick files; a plain click picks none but counts from the file clicked (and
@@ -1131,9 +1178,11 @@ fn item_row(tree: &mut Tree, ui: &mut Ui, k: usize, item: &Item, depth: usize) {
                     show_in_folder(path);
                 }
             }
-            ui.separator();
-            if let Some(to) = crate::group_folders::move_menu(ui, g, lang, &folders, None) {
-                action = Some(move_to(to));
+            if !rows.fixed {
+                ui.separator();
+                if let Some(to) = crate::group_folders::move_menu(ui, g, lang, &folders, None) {
+                    action = Some(move_to(to));
+                }
             }
         });
     } else if let Some(path) = &item.file.path {
@@ -1142,18 +1191,38 @@ fn item_row(tree: &mut Tree, ui: &mut Ui, k: usize, item: &Item, depth: usize) {
             action = Some(PanelAction::Open { group: g.name.clone(), path: path.clone() });
         }
         let paths: Vec<String> = files.iter().filter_map(|f| f.path.clone()).collect();
-        resp.context_menu(|ui| {
-            if ui.button(lang.tr("Remove from Group")).on_hover_text(lang.tr("The file itself stays where it is.")).clicked() {
-                action = Some(PanelAction::Remove { group: g.name.clone(), paths: paths.clone() });
-            }
-            if let Some(to) = crate::group_folders::move_menu(ui, g, lang, &folders, None) {
-                action = Some(move_to(to));
-            }
-        });
+        // A repository's project's files are never taken out or moved here.
+        if !rows.fixed {
+            resp.context_menu(|ui| {
+                if ui.button(lang.tr("Remove from Group")).on_hover_text(lang.tr("The file itself stays where it is.")).clicked() {
+                    action = Some(PanelAction::Remove { group: g.name.clone(), paths: paths.clone() });
+                }
+                if let Some(to) = crate::group_folders::move_menu(ui, g, lang, &folders, None) {
+                    action = Some(move_to(to));
+                }
+            });
+        }
     }
     if action.is_some() {
         tree.action = action;
     }
+}
+
+/// A file a group lists that can't be opened here ([`Item::unavailable`]): its row dimmed, nothing
+/// done on a tap, and under the pointer why and where the file is. Nothing is said otherwise, and
+/// the file stays in its group.
+fn unavailable_row(ui: &mut Ui, rows: &Rows, item: &Item, depth: usize) {
+    let (t, lang) = (rows.t, rows.lang);
+    let (r, resp) = ui.allocate_exact_size(vec2(rows.width, 24.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, &item.title));
+    let ink = t.text_dim.gamma_multiply(0.55);
+    let at = Rect::from_center_size(pos2(r.left() + 46.0 + INDENT * depth as f32, r.center().y), vec2(14.0, 14.0));
+    icons::paint(ui.painter(), at, item.icon, ink);
+    let font = theme::ui_font(12.5);
+    let shown = crate::file_tabs::fit(ui, &item.title, &font, (r.right() - at.right() - 12.0).max(20.0));
+    ui.painter().text(pos2(at.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown, font, ink);
+    let path = item.file.path.as_deref().unwrap_or_default();
+    resp.on_hover_text(format!("{}\n{path}", lang.tr("Not in the repository, so it can't be opened here:")));
 }
 
 /// A file of the tree being dragged, with the files picked with it (their count by the pointer):
@@ -1368,6 +1437,11 @@ fn group_row(
         if !on && ui.button(lang.tr("Go to This Group")).clicked() {
             action = Some(PanelAction::Switch(g.name.clone()));
         }
+        // A repository's project's groups are only read.
+        if rows.fixed {
+            ui.label(egui::RichText::new(lang.tr("The repository's projects are only read here: they are changed on a PC.")).small().weak());
+            return;
+        }
         if ui.button(lang.tr("Rename Group…")).clicked() {
             action = Some(PanelAction::Dialog("renameGroup", json!({"name": g.name})));
         }
@@ -1446,7 +1520,8 @@ pub(crate) fn panel(app: &mut SheetApp, ui: &mut Ui) {
     let mut picks = std::mem::take(&mut app.group_picks);
     let listed = open_files_listed(app);
     let order = app.ui.file_order;
-    let rows = Rows { t: &t, lang, width: ui.available_width(), order };
+    let fixed = crate::github::repo_project(app);
+    let rows = Rows { t: &t, lang, width: ui.available_width(), order, fixed };
     let mut action = None;
     // The groups' rows as drawn, and the one being dragged or let go (Your Own Order).
     let mut group_rects: Vec<(String, Rect)> = Vec::new();
@@ -1456,8 +1531,8 @@ pub(crate) fn panel(app: &mut SheetApp, ui: &mut Ui) {
     for (i, g) in groups.iter().enumerate() {
         let on = g.name == current;
         let open = ui.data(|d| d.get_temp::<bool>(fold_id(&g.name))).unwrap_or(on);
-        let count = if on { listed.len() } else { g.files.len() };
-        let (r, resp, asked) = group_row(app, ui, g, (i, last), (on, open, count), &rows);
+        let items = items_of(app, g, (on, fixed), &listed);
+        let (r, resp, asked) = group_row(app, ui, g, (i, last), (on, open, items.len()), &rows);
         group_rects.push((g.name.clone(), r));
         if resp.dragged() {
             dragged = Some(g.name.clone());
@@ -1469,7 +1544,6 @@ pub(crate) fn panel(app: &mut SheetApp, ui: &mut Ui) {
         if !open {
             continue;
         }
-        let items = if on { items_in_use(app, g, &listed) } else { items_kept(g, order) };
         if items.is_empty() && g.folders.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(40.0);
@@ -1527,7 +1601,10 @@ fn act(app: &mut SheetApp, ui: &Ui, action: PanelAction, current: &str) {
             let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(name == current);
             ui.data_mut(|d| d.insert_temp(id, !open));
         }
-        PanelAction::Activate(w) => app.run_or_alert("window.activate", json!({"window": w})),
+        PanelAction::Activate(w) => {
+            app.run_or_alert("window.activate", json!({"window": w}));
+            crate::panes::tuck_after_pick(app, ui.ctx());
+        }
         PanelAction::Close(w) => app.run_or_alert("window.close", json!({"window": w})),
         PanelAction::CloseOthers(w) => close_each(app, Some(w)),
         PanelAction::CloseAll => close_each(app, None),
@@ -1550,6 +1627,17 @@ fn act(app: &mut SheetApp, ui: &Ui, action: PanelAction, current: &str) {
         PanelAction::NewRequest(folder) => crate::api_view::new_request(app, Some(folder)),
         PanelAction::NewFile(folder) => crate::file_tabs::new_other(app, Some(folder)),
         PanelAction::Open { group, path } => {
+            // A repository's project's file: fetched and opened alone (in its group, gone to first).
+            if crate::github::repo_project(app) {
+                if group != current {
+                    switch(app, Target::Group(group.clone()));
+                }
+                if app.ui.group == group {
+                    crate::github::open_listed(app, &path, ui.ctx());
+                    crate::panes::tuck_after_pick(app, ui.ctx());
+                }
+                return;
+            }
             // Its group's files open with it in front.
             if let Some(g) = app.ui.groups.iter_mut().find(|g| g.name == group) {
                 g.active = Some(path);
@@ -1635,6 +1723,10 @@ pub(crate) fn new_menu(app: &mut SheetApp, ui: &mut Ui) {
     ui.separator();
     if ui.button(lang.tr("Open…")).clicked() {
         app.run_or_alert("file.open", json!({}));
+    }
+    // A repository's project's groups and folders are made on a PC.
+    if crate::github::repo_project(app) {
+        return;
     }
     ui.separator();
     if ui.button(lang.tr("New Folder…")).clicked() {

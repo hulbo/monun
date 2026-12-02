@@ -2164,6 +2164,16 @@ const MORE: &[(&str, &str)] = &[
     ("Find a file by name", "파일 이름으로 찾기"),
     ("Opening {name}…", "{name} 여는 중…"),
     ("Reading the list of files…", "파일 목록을 읽는 중…"),
+    ("Reading the projects…", "프로젝트를 읽는 중…"),
+    ("Not in the repository, so it can't be opened here:", "저장소에 없는 파일이라 여기서 열 수 없습니다:"),
+    (
+        "The repository's projects are only read here: they are changed on a PC.",
+        "저장소의 프로젝트는 여기서 보기만 합니다. 바꾸는 일은 PC에서 합니다.",
+    ),
+    (
+        "The repository has no projects: they are made in Monun on a PC whose working root folder is the repository.",
+        "저장소에 프로젝트가 없습니다. 저장소를 작업 루트 폴더로 둔 PC의 모눈에서 만듭니다.",
+    ),
     ("No file's name holds that.", "이름에 그 글자가 든 파일이 없습니다."),
     ("This folder is empty.", "이 폴더는 비어 있습니다."),
     ("GitHub listed only part of this repository: it holds too many files.", "파일이 너무 많아 GitHub가 저장소의 일부만 알려 주었습니다."),

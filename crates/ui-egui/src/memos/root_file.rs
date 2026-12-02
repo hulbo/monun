@@ -150,8 +150,12 @@ pub(super) fn tell(app: &mut SheetApp, title: &str, detail: &str) {
     app.message = Some((lang.tr("Monun").to_string(), format!("{}\n\n{detail}", lang.tr(title))));
 }
 
-/// The working root, when there is one.
+/// The working root, when there is one. A GitHub repository's copy (the Android app's working root,
+/// [`crate::github`]) keeps no memos: they stay in the app's own settings.
 fn root_of(app: &SheetApp) -> Option<&str> {
+    if app.github.is_some() {
+        return None;
+    }
     app.ui.root.as_deref().filter(|r| !r.trim().is_empty())
 }
 

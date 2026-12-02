@@ -35,7 +35,8 @@ and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROI
   the documents' vertical scroll bars start below it, `panes::below_handle`; a web page, whose
   scroll bar is its own, leaves the handle's strip by the edge, `panes::beside_handle`. The handle
   itself never moves for a kind of file); under the pointer the panel slides out over the files as a card
-  as tall as what it holds (`panes::slid_out`, the layer's look) and stays while the pointer, a
+  as tall as what it holds (`panes::slid_out`, the layer's look) and stays while the pointer (a finger's touch: until a press elsewhere or a file picked in it,
+  `panes::tuck_after_pick`), a
   menu it opened or a drag is on it (`SheetApp::group_peek`), and its pin keeps it shown again as
   it was.
   Another pane shows in the group panel's place while open. Tests:
@@ -90,6 +91,10 @@ and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROI
   tapped with `contents` (raw) on a thread, copies it to the app's storage and opens the copy
   read-only (`DocState::read_only`: never dirty; `writable` refuses saves, exports and prints).
   Certificates: Mozilla's built in on Android (`RootCerts::WebPki`), the platform verifier elsewhere.
+  A repository's `.monun` projects come with the listing into the copies' top (`github::copy_root`),
+  which becomes the working root; while one is in use (`github::repo_project`) it is only read: the
+  group panel lists its files, a tap fetches one, a file the repository lacks is dimmed and can't
+  be picked (no message, nothing taken out), and nothing is written.
 - Web tabs: `crates/ui-egui/src/web_view.rs` and `apps/monun/src/web.rs` (Windows). An HTML file or
   a site link (`.url`, which New › Site Link writes) is an empty read-only tab to the engine
   (`TextKind::Web`, `docs::web_workbook`). Each frame the tab lists which page shows where

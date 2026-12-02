@@ -175,6 +175,8 @@ impl SheetApp {
         self.guard_window_close(ctx);
         // Files read asynchronously (web file picker, dropped files).
         self.poll_async_opens();
+        // A GitHub repository's listing, files and projects (the Android app's).
+        crate::github::tick(self, ctx);
         let saves = now_ms();
         self.autosave(ctx);
         self.watch_files(ctx);

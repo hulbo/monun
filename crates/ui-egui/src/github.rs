@@ -2,8 +2,15 @@
 //! in the start page's place, a file tapped copied to the device and opened read-only
 //! ([`monun_engine::DocState::read_only`]). Nothing is ever sent back: the token needs no more
 //! than Contents: read on the one repository.
+//!
+//! A repository that is a working root folder of 모눈's on a PC keeps its projects in `.monun`
+//! ([`crate::projects`]): they are fetched with the listing into the folder standing for the
+//! repository's top ([`copy_root`]), which becomes the working root, so the group panel shows
+//! their groups. They are only read here ([`repo_project`]): a group's files open one by one as
+//! they are tapped, and one the repository doesn't have (a file on a PC's disk) is listed dimmed
+//! and can't be picked, with no message and nothing taken out of the group.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,6 +106,9 @@ impl Fail {
 /// What a thread brings back.
 type Slot<T> = Arc<Mutex<Option<Result<T, Fail>>>>;
 
+/// A file fetched: its path in the repository and its contents.
+type Fetched = (String, Vec<u8>);
+
 /// What is being fetched: the listing, or one file (its path).
 enum Job {
     Tree(Slot<(Vec<Entry>, bool)>),
@@ -126,6 +136,11 @@ pub struct State {
     folder: String,
     find: String,
     job: Option<Job>,
+    /// The repository's projects being fetched: their paths and contents.
+    projects_job: Option<Slot<Vec<Fetched>>>,
+    /// The repository's projects were taken in once this run: one goes in use by itself only the
+    /// first time ([`take_projects`]).
+    projects_seen: bool,
     error: Option<Fail>,
 }
 
@@ -149,6 +164,8 @@ impl State {
             folder: String::new(),
             find: String::new(),
             job: None,
+            projects_job: None,
+            projects_seen: false,
             error: None,
         }
     }
@@ -177,6 +194,22 @@ impl State {
         self.error = spawn(slot.clone(), ctx.clone(), fetch).err();
         if self.error.is_none() {
             self.job = Some(Job::File(path.to_string(), slot));
+        }
+    }
+
+    /// Fetches the repository's projects (their `paths`), on a thread.
+    fn fetch_projects(&mut self, paths: Vec<String>, ctx: &egui::Context) {
+        let slot: Slot<Vec<Fetched>> = Arc::default();
+        let (api, settings) = (self.api.clone(), self.settings.clone());
+        let fetch = move || {
+            paths
+                .into_iter()
+                .map(|p| get(&file_url(&api, &settings, &p), &settings.token, "application/vnd.github.raw+json", FILE_MAX).map(|body| (p, body)))
+                .collect::<Result<Vec<_>, Fail>>()
+        };
+        match spawn(slot.clone(), ctx.clone(), fetch) {
+            Ok(()) => self.projects_job = Some(slot),
+            Err(e) => self.error = Some(e),
         }
     }
 }
@@ -255,12 +288,19 @@ pub fn found<'a>(tree: &'a [Entry], find: &str) -> Vec<&'a Entry> {
     v
 }
 
+/// The folder under `cache` standing for the top of the repository `s` names (its branch's): its
+/// files' copies go in it at their places ([`copy_path`]), and its projects in its `.monun`, so it
+/// is the working root a project's files are found under ([`crate::projects::resolve`]).
+pub fn copy_root(cache: &Path, s: &Settings) -> PathBuf {
+    let flat = |p: &str| p.trim().replace(['/', '\\', ':'], "_");
+    cache.join(flat(&s.owner)).join(flat(&s.repo)).join(flat(s.branch()))
+}
+
 /// Where the copy of `path` goes under `cache`: a folder of its repository and branch, then the
 /// path's own folders. `None` for a name a device's files can't take.
 pub fn copy_path(cache: &Path, s: &Settings, path: &str) -> Option<PathBuf> {
     let safe = |p: &str| !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', ':', '\0']);
-    let flat = |p: &str| p.trim().replace(['/', '\\', ':'], "_");
-    let mut out = cache.join(flat(&s.owner)).join(flat(&s.repo)).join(flat(s.branch()));
+    let mut out = copy_root(cache, s);
     for seg in path.split('/') {
         if !safe(seg) {
             return None;
@@ -312,14 +352,39 @@ fn get(_url: &str, _token: &str, _accept: &str, _limit: u64) -> Result<Vec<u8>, 
     Err(Fail::new("This build reads no repository.", ""))
 }
 
+/// The repository's projects in `tree`: the files right in its `.monun` folder named `*.json`, as
+/// 모눈 on a PC keeps a working root's projects ([`crate::projects::list`]).
+fn project_files(tree: &[Entry]) -> Vec<String> {
+    let prefix = format!("{}/", crate::projects::FOLDER);
+    tree.iter()
+        .filter(|e| {
+            !e.dir
+                && e.path.strip_prefix(prefix.as_str()).is_some_and(|name| {
+                    // As a PC writes them (`<name>.json`), so a project is read by its name here too.
+                    !name.contains('/') && name.len() > ".json".len() && name.ends_with(".json")
+                })
+        })
+        .map(|e| e.path.clone())
+        .collect()
+}
+
 /// What a finished job brings.
 enum Done {
     Tree(Result<(Vec<Entry>, bool), Fail>),
     File(String, Result<Vec<u8>, Fail>),
 }
 
-/// Takes what a finished job brought: the listing kept, a file opened.
+/// Takes what a finished job brought: the listing kept (and the repository's projects fetched with
+/// it), a file opened, the projects taken in.
 fn poll(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(st) = app.github.as_mut() else { return };
+    if let Some(done) = st.projects_job.as_ref().and_then(taken) {
+        st.projects_job = None;
+        match done {
+            Ok(files) => take_projects(app, &files),
+            Err(e) => st.error = Some(e),
+        }
+    }
     let Some(st) = app.github.as_mut() else { return };
     let done = match &st.job {
         Some(Job::Tree(s)) => taken(s).map(Done::Tree),
@@ -327,7 +392,7 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
         None => None,
     };
     let Some(done) = done else {
-        if st.job.is_some() {
+        if st.job.is_some() || st.projects_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         return;
@@ -339,11 +404,115 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
             if !st.folder.is_empty() && !tree.iter().any(|e| e.dir && e.path == st.folder) {
                 st.folder.clear();
             }
+            let projects = project_files(&tree);
             st.tree = Some(tree);
             st.truncated = cut;
+            if projects.is_empty() {
+                take_projects(app, &[]);
+            } else {
+                st.fetch_projects(projects, ctx);
+            }
         }
         Done::Tree(Err(e)) | Done::File(_, Err(e)) => st.error = Some(e),
         Done::File(path, Ok(bytes)) => open_copy(app, &path, &bytes),
+    }
+}
+
+/// Takes in the repository's projects (`files`: their paths and contents). They are kept in the
+/// `.monun` folder of the folder standing for the repository's top ([`copy_root`]), those it no
+/// longer has gone, and that folder becomes the working root. The project in use is read again
+/// (one the repository no longer has gives way to its first project, or This PC's groups); the
+/// first time, with no file open, the repository's first project goes in use, so its groups show.
+fn take_projects(app: &mut SheetApp, files: &[(String, Vec<u8>)]) {
+    let Some(st) = app.github.as_mut() else { return };
+    let first_time = !std::mem::replace(&mut st.projects_seen, true);
+    let root = copy_root(&st.cache, &st.settings);
+    let dir = root.join(crate::projects::FOLDER);
+    let names: Vec<&str> = files.iter().filter_map(|(p, _)| p.rsplit('/').next()).collect();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json") && !names.contains(&name.as_str()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    for (name, (_, bytes)) in names.iter().zip(files) {
+        if let Err(e) = crate::projects::write_whole(&dir.join(name), &String::from_utf8_lossy(bytes)) {
+            st.error = Some(Fail::new("The copy couldn't be written ({detail}).", e));
+            return;
+        }
+    }
+    let root = root.to_string_lossy().into_owned();
+    let projects = crate::projects::list(&root);
+    let same_root = app.project_loaded.as_ref().is_some_and(|l| l.root == root);
+    app.ui.root = Some(root);
+    match app.ui.project.clone() {
+        Some(p) if same_root && projects.contains(&p) => crate::projects::at_start(app),
+        Some(_) => crate::groups::switch(app, crate::groups::Target::Project(projects.first().cloned())),
+        None if first_time && app.session.documents().is_empty() => {
+            if let Some(first) = projects.first() {
+                crate::groups::switch(app, crate::groups::Target::Project(Some(first.clone())));
+            }
+        }
+        None => {}
+    }
+}
+
+/// Whether the groups in use are a repository's project's ([`take_projects`]): read here, never
+/// changed.
+pub(crate) fn repo_project(app: &SheetApp) -> bool {
+    app.github.is_some() && app.ui.project.is_some()
+}
+
+/// The repository's path of the file `path` as a project of it names it (its copy's place under
+/// [`copy_root`]), when the repository has that file (when GitHub listed only part of it, any file
+/// under its top might be there).
+fn repo_path(app: &SheetApp, path: &str) -> Option<String> {
+    let st = app.github.as_ref()?;
+    let rel = Path::new(path).strip_prefix(copy_root(&st.cache, &st.settings)).ok()?;
+    let parts = rel.components().map(|c| if let Component::Normal(s) = c { s.to_str() } else { None }).collect::<Option<Vec<&str>>>()?;
+    let rel = parts.join("/");
+    let tree = st.tree.as_ref()?;
+    let there = tree.iter().any(|e| !e.dir && e.path == rel) || (st.truncated && !rel.is_empty());
+    there.then_some(rel)
+}
+
+/// Whether the file `path` of a repository's project can be opened here: a file of the repository.
+/// One on a PC's disk, or one the repository doesn't have, can't.
+pub(crate) fn available(app: &SheetApp, path: &str) -> bool {
+    repo_path(app, path).is_some()
+}
+
+/// Opens the file `path` of a repository's project (its row tapped in the group panel): fetched,
+/// then opened as a copy to read. One the repository doesn't have does nothing.
+pub(crate) fn open_listed(app: &mut SheetApp, path: &str, ctx: &egui::Context) {
+    let Some(rel) = repo_path(app, path) else { return };
+    let lang = app.ui.language;
+    if let Some(st) = app.github.as_mut() {
+        st.fetch(&rel, ctx);
+    }
+    let name = rel.rsplit('/').next().unwrap_or(&rel);
+    app.toast = Some((lang.tr("Opening {name}…").replace("{name}", name), crate::now_ms()));
+}
+
+/// Each frame: what the threads brought is taken in (a file asked for from the group panel comes
+/// while the page isn't shown), and every copy open is read-only however it was opened (a group's
+/// files opened again with it).
+pub(crate) fn tick(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(cache) = app.github.as_ref().map(|st| st.cache.clone()) else { return };
+    poll(app, ctx);
+    let copies: Vec<u64> = app
+        .session
+        .documents()
+        .iter()
+        .filter(|d| !d.read_only && d.path.as_deref().is_some_and(|p| Path::new(p).starts_with(&cache)))
+        .map(|d| d.uid)
+        .collect();
+    for uid in copies {
+        if let Some(d) = app.session.document_mut(uid) {
+            d.read_only = true;
+        }
     }
 }
 
@@ -534,6 +703,8 @@ fn files(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens
         busy(ui, &lang.tr("Opening {name}…").replace("{name}", name), t);
     } else if matches!(st.job, Some(Job::Tree(_))) {
         busy(ui, lang.tr("Reading the list of files…"), t);
+    } else if st.projects_job.is_some() {
+        busy(ui, lang.tr("Reading the projects…"), t);
     }
     if let Some(e) = &st.error {
         ui.label(RichText::new(e.text(lang)).font(theme::ui_font(13.0)).color(t.danger));
@@ -680,6 +851,31 @@ mod tests {
         assert_eq!(copy_path(cache, &s, "../a.md"), None);
         assert_eq!(copy_path(cache, &s, "docs//a.md"), None);
         assert_eq!(copy_path(cache, &s, "c:\\a.md"), None);
+    }
+
+    #[test]
+    fn a_projects_file_is_found_where_its_copy_goes() {
+        let cache = Path::new("cache");
+        let s = settings();
+        let root = copy_root(cache, &s).to_string_lossy().into_owned();
+        let resolved = crate::projects::resolve(&root, "docs/a.md");
+        assert_eq!(Some(PathBuf::from(resolved)), copy_path(cache, &s, "docs/a.md"));
+    }
+
+    #[test]
+    fn the_projects_are_the_json_files_right_in_the_monun_folder() {
+        let e = |path: &str, dir: bool| Entry { path: path.into(), dir, size: 0 };
+        let tree = [
+            e(".monun", true),
+            e(".monun/Plans.json", false),
+            e(".monun/Other.JSON", false),
+            e(".monun/memos", true),
+            e(".monun/memos/memos.json", false),
+            e(".monun/.json", false),
+            e(".monun/notes.txt", false),
+            e("docs/.monun/Deep.json", false),
+        ];
+        assert_eq!(project_files(&tree), [".monun/Plans.json"]);
     }
 
     #[test]

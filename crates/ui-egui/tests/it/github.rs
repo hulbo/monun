@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use monun_engine::Session;
 use monun_ui_egui::SheetApp;
 use monun_ui_egui::github::{Settings, State};
@@ -21,11 +21,20 @@ const TREE: &str = r#"{"sha":"x","truncated":false,"tree":[
 /// A server on this PC answering GitHub's API for one repository (its list and `docs/plan.md`;
 /// anything else is not found); each request comes back whole.
 fn github() -> (u16, std::sync::mpsc::Receiver<String>) {
+    serve(vec![
+        ("/repos/someone/notes/git/trees/main?recursive=1", TREE.as_bytes().to_vec()),
+        ("/repos/someone/notes/contents/docs/plan.md?ref=main", b"# Plan\n\nStep one.\n".to_vec()),
+    ])
+}
+
+/// A server on this PC answering GitHub's API with `routes` (a request line holding the first, the
+/// second; anything else is not found), for a few requests; each request comes back whole.
+fn serve(routes: Vec<(&'static str, Vec<u8>)>) -> (u16, std::sync::mpsc::Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Ok((mut s, _)) = listener.accept() else { return };
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
             let mut got = Vec::new();
@@ -39,12 +48,9 @@ fn github() -> (u16, std::sync::mpsc::Receiver<String>) {
             }
             let request = String::from_utf8_lossy(&got).into_owned();
             let line = request.lines().next().unwrap_or_default().to_string();
-            let (status, body): (&str, &[u8]) = if line.contains("/repos/someone/notes/git/trees/main?recursive=1") {
-                ("200 OK", TREE.as_bytes())
-            } else if line.contains("/repos/someone/notes/contents/docs/plan.md?ref=main") {
-                ("200 OK", b"# Plan\n\nStep one.\n")
-            } else {
-                ("404 Not Found", br#"{"message":"Not Found"}"#)
+            let (status, body): (&str, &[u8]) = match routes.iter().find(|(at, _)| line.contains(at)) {
+                Some((_, body)) => ("200 OK", body),
+                None => ("404 Not Found", br#"{"message":"Not Found"}"#),
             };
             let _ = tx.send(request);
             let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -113,6 +119,67 @@ fn a_repositorys_files_are_listed_and_one_opens_read_only() {
     h.get_by_label("Back to the files").click();
     h.run_steps(3);
     assert!(h.query_by_label("Repository files").is_some(), "the file again");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn a_repositorys_project_shows_its_groups_and_a_file_it_lacks_cant_be_picked() {
+    // As 모눈 on a PC keeps a project in its working root's `.monun`: a group listing a file the
+    // repository has, one it doesn't, and one on the PC's own disk.
+    let project = br#"{"monun":1,"groups":[{"name":"Plans","files":["docs/plan.md","old/gone.xlsx","C:\\Work\\local.sql"]}]}"#;
+    let tree = r#"{"sha":"x","truncated":false,"tree":[
+        {"path":".monun","type":"tree"},
+        {"path":".monun/Team.json","type":"blob","size":100},
+        {"path":"docs","type":"tree"},
+        {"path":"docs/plan.md","type":"blob","size":18}]}"#;
+    let (port, got) = serve(vec![
+        ("/repos/someone/notes/git/trees/main?recursive=1", tree.as_bytes().to_vec()),
+        ("/repos/someone/notes/contents/.monun/Team.json?ref=main", project.to_vec()),
+        ("/repos/someone/notes/contents/docs/plan.md?ref=main", b"# Plan\n\nStep one.\n".to_vec()),
+    ]);
+    let cache = std::env::temp_dir().join(format!("monun-github-project-{}", std::process::id()));
+    let mut app = crate::common::app(Session::new());
+    app.use_file_tabs();
+    let api = format!("http://127.0.0.1:{port}");
+    let settings = Settings { owner: "someone".into(), repo: "notes".into(), token: "t".into(), api, ..Settings::default() };
+    app.github = Some(State::new(settings, cache.clone()));
+    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    // The repository's project goes in use with the listing: its group shows in the group panel.
+    until(&mut h, "the project", |h| h.state().ui.project.as_deref() == Some("Team"));
+    assert_eq!(h.state().ui.group, "Plans");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Group panel").click();
+    h.run_steps(3);
+    // The file the repository has can be picked; the one it lacks and the PC's can't.
+    assert!(!h.get_by_label("plan.md").accesskit_node().is_disabled());
+    for name in ["gone.xlsx", "local.sql"] {
+        assert!(h.get_by_label(name).accesskit_node().is_disabled(), "{name} dimmed");
+    }
+    h.get_by_label("gone.xlsx").click();
+    h.run_steps(4);
+    assert!(h.state().message.is_none(), "nothing is said");
+    assert!(h.state().session.active().is_none(), "nothing opens");
+    // The file it has, tapped: fetched and opened to read; the group keeps all three.
+    h.get_by_label("plan.md").click();
+    until(&mut h, "the file open", |h| h.state().session.active().is_some());
+    h.run_steps(3);
+    let d = h.state().session.active().unwrap();
+    assert!(d.read_only);
+    assert_eq!(d.display_title(), "plan.md");
+    let g = h.state().ui.groups.iter().find(|g| g.name == "Plans").unwrap();
+    assert_eq!(g.files.len(), 3, "{:?}", g.files);
+    assert!(h.get_by_label("gone.xlsx").accesskit_node().is_disabled(), "still listed, still dimmed");
+    // Nothing was asked for the files the repository lacks, and its project was never rewritten.
+    let asked: Vec<String> = got.try_iter().map(|r| r.lines().next().unwrap_or_default().to_string()).collect();
+    assert!(!asked.iter().any(|l| l.contains("gone.xlsx") || l.contains("local.sql")), "{asked:?}");
+    let kept = cache.join("someone").join("notes").join("main").join(".monun").join("Team.json");
+    assert_eq!(std::fs::read(&kept).unwrap(), project.to_vec());
     let _ = std::fs::remove_dir_all(&cache);
 }
 
