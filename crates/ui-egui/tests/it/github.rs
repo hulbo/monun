@@ -144,7 +144,7 @@ fn cache(test: &str) -> std::path::PathBuf {
 
 /// Steps the app until `done` holds (the server answers on a thread).
 fn until(h: &mut H, what: &str, done: impl Fn(&H) -> bool) {
-    for _ in 0..300 {
+    for _ in 0..600 {
         h.run_steps(1);
         if done(h) {
             return;

@@ -620,6 +620,38 @@ fn going_to_another_group_folds_the_one_left_and_unfolds_the_new_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_group_opened_shows_its_folders_folded() {
+    let dir = folder("folders-folded");
+    let mut h = harness(&[path(&dir, "a.xlsx"), path(&dir, "b.md")]);
+    // Default group's b.md in a folder left unfolded.
+    {
+        let g = &mut h.state_mut().ui.groups[0];
+        g.folders.push(monun_ui_egui::group_folders::Folder { id: 7, name: "API".into(), ..Default::default() });
+        g.placed.insert(path(&dir, "b.md"), 7);
+    }
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Group panel").click();
+    h.run_steps(3);
+    let shown = |h: &egui_kittest::Harness<'static, SheetApp>, name: &str| h.query_all_by_label(name).count();
+    let api_folded = |h: &egui_kittest::Harness<'static, SheetApp>| {
+        h.state().ui.groups.iter().find(|g| g.name == "Default group").and_then(|g| g.folders.first()).map(|f| f.folded)
+    };
+    assert_eq!(api_folded(&h), Some(false));
+    // Away to another group and back: the folder shows folded, its file hidden in the panel.
+    groups::switch(h.state_mut(), Target::New { name: "SFR002".into(), take: false });
+    h.run_steps(3);
+    groups::switch(h.state_mut(), Target::Group("Default group".into()));
+    h.run_steps(4);
+    assert_eq!(api_folded(&h), Some(true));
+    let open_and_listed = shown(&h, "b.md");
+    // A click unfolds it.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "API").click();
+    h.run_steps(3);
+    assert_eq!(api_folded(&h), Some(false));
+    assert_eq!(shown(&h, "b.md"), open_and_listed + 1, "its file listed again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Right-clicks the group panel's row `label` (the one furthest right) and clicks `item` in its menu
 /// (the lowest of that name: a menu opens below the row).
 fn panel_menu(h: &mut egui_kittest::Harness<'static, SheetApp>, label: &str, item: &str) {

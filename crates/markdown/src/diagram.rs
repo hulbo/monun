@@ -49,7 +49,15 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
     FONTS
         .get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
+            if cfg!(target_os = "android") {
+                // fontdb knows no Android font folder: its Korean and Latin faces, by file. (The
+                // labels' widths are then guessed by mermaid-rs-renderer, which finds no font.)
+                for file in ["NotoSansCJK-Regular.ttc", "Roboto-Regular.ttf"] {
+                    let _ = db.load_font_file(format!("/system/fonts/{file}"));
+                }
+            } else {
+                db.load_system_fonts();
+            }
             db.set_sans_serif_family(font_family());
             Arc::new(db)
         })

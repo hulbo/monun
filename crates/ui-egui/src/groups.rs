@@ -468,10 +468,20 @@ fn go(app: &mut SheetApp, target: &Target) {
     if let Some(g) = group {
         app.ui.group = g.name.clone();
         touch(app, &g.name);
+        fold_folders(app, &g.name);
         open_group(app, &g);
     }
     sync(app);
     persist(app);
+}
+
+/// A group opened shows its folders folded: what they hold shows as each is unfolded.
+fn fold_folders(app: &mut SheetApp, group: &str) {
+    for g in app.ui.groups.iter_mut().filter(|g| g.name == group) {
+        for f in &mut g.folders {
+            f.folded = true;
+        }
+    }
 }
 
 /// Saves every file with unsaved changes, asking where for one never saved. `false` when one is

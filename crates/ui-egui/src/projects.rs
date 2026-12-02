@@ -360,14 +360,20 @@ fn view_of(project: &str, app: &SheetApp) -> ProjectView {
 /// Gives `groups` this PC's place in them; returns the group to use: the one last used here, or
 /// else the first.
 fn apply_view(groups: &mut [FileGroup], view: Option<&ProjectView>) -> String {
-    if let Some(v) = view {
-        for g in groups.iter_mut() {
-            if let Some(gv) = v.groups.iter().find(|x| x.name == g.name) {
+    for g in groups.iter_mut() {
+        match view.and_then(|v| v.groups.iter().find(|x| x.name == g.name)) {
+            Some(gv) => {
                 g.active = gv.active.clone();
                 g.used = gv.used;
                 g.env = gv.env.clone();
                 for f in &mut g.folders {
                     f.folded = gv.folded.contains(&f.id);
+                }
+            }
+            // A group this PC hasn't used yet shows its folders folded.
+            None => {
+                for f in &mut g.folders {
+                    f.folded = true;
                 }
             }
         }
@@ -593,13 +599,15 @@ pub(crate) fn watch(app: &mut SheetApp) {
 fn merged(app: &SheetApp, mut theirs: Vec<FileGroup>, base: Option<&[FileGroup]>) -> (Vec<FileGroup>, Vec<String>) {
     let mut arrivals = Vec::new();
     for g in theirs.iter_mut() {
-        if let Some(o) = app.ui.groups.iter().find(|o| o.name == g.name) {
+        let ours = app.ui.groups.iter().find(|o| o.name == g.name);
+        if let Some(o) = ours {
             g.active = o.active.clone();
             g.used = o.used;
             g.env = o.env.clone();
-            for f in &mut g.folders {
-                f.folded = o.folder(f.id).is_some_and(|x| x.folded);
-            }
+        }
+        // A group or folder that came from outside shows folded.
+        for f in &mut g.folders {
+            f.folded = ours.and_then(|o| o.folder(f.id)).is_none_or(|x| x.folded);
         }
     }
     if let Some(ours) = app.ui.groups.iter().find(|g| g.name == app.ui.group).cloned() {
@@ -1028,6 +1036,26 @@ mod tests {
         assert_eq!(stored("/home/u/docs", "/home/u/docs/a/b.md"), "a/b.md");
         assert_eq!(stored("/home/u/docs", "/home/u/other/b.md"), "/home/u/other/b.md");
         assert_eq!(resolve("/srv/docs", "a/b.md"), "/srv/docs/a/b.md");
+    }
+
+    #[test]
+    fn a_group_this_pc_has_not_used_shows_its_folders_folded() {
+        let folder = |id| crate::group_folders::Folder { id, name: format!("F{id}"), ..Default::default() };
+        let group = |name: &str| FileGroup { name: name.into(), folders: vec![folder(1), folder(2)], ..FileGroup::default() };
+        // No place here yet (a project read for the first time on this PC, or on a phone).
+        let mut groups = vec![group("A"), group("B")];
+        assert_eq!(apply_view(&mut groups, None), "A");
+        assert!(groups.iter().all(|g| g.folders.iter().all(|f| f.folded)));
+        // A group used here keeps its folders as they were left; one not used here, folded.
+        let view = ProjectView {
+            project: "p".into(),
+            group: "B".into(),
+            groups: vec![GroupView { name: "B".into(), folded: vec![2], ..GroupView::default() }],
+        };
+        let mut groups = vec![group("A"), group("B")];
+        assert_eq!(apply_view(&mut groups, Some(&view)), "B");
+        let folded = |g: &FileGroup| g.folders.iter().map(|f| f.folded).collect::<Vec<_>>();
+        assert_eq!((folded(&groups[0]), folded(&groups[1])), (vec![true, true], vec![false, true]));
     }
 
     #[test]
