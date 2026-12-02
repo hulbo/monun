@@ -3704,6 +3704,7 @@ dependencies = [
  "android_logger",
  "eframe",
  "egui",
+ "jni 0.22.4",
  "log",
  "monun-engine",
  "monun-ui-egui",

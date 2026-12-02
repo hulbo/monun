@@ -39,6 +39,8 @@ eframe = { workspace = true, features = ["default_fonts", "glow", "android-nativ
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 # The log in `adb logcat`, tagged `monun`.
 android_logger = { version = "0.14", default-features = false }
+# Android's clipboard (`src/clipboard.rs`), with the JNI crate android-activity uses.
+jni = "0.22.4"
 
 [package.metadata.android]
 package = "kr.hulbo.monun"

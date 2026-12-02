@@ -10,6 +10,8 @@ use monun_ui_egui::github;
 use monun_ui_egui::{Services, SheetApp};
 use winit::platform::android::activity::AndroidApp;
 
+mod clipboard;
+
 /// Where the repository read and its token are kept, in the app's own storage.
 const SETTINGS: &str = "github.json";
 
@@ -19,7 +21,14 @@ const SETTINGS: &str = "github.json";
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("monun"));
-    let options = eframe::NativeOptions { android_app: Some(android.clone()), renderer: eframe::Renderer::Glow, ..Default::default() };
+    let options = eframe::NativeOptions {
+        android_app: Some(android.clone()),
+        renderer: eframe::Renderer::Glow,
+        // egui-winit has no clipboard on Android: Ctrl+C, X and V come as keys, and the shell
+        // turns them into egui's clipboard events with Android's clipboard (`raw_input_hook`).
+        clipboard_shortcuts: false,
+        ..Default::default()
+    };
     // The app's own storage (no other app reads it): the settings, and the files' copies.
     let data = android.internal_data_path();
     let result = eframe::run_native(
@@ -29,7 +38,7 @@ fn android_main(android: AndroidApp) {
             let mut session = Session::new();
             // A phone's width goes to the sheet: the cell's text shows where it is tapped instead.
             session.prefs.formula_bar = false;
-            let mut app = SheetApp::new(session, Services::default());
+            let mut app = SheetApp::new(session, services());
             app.use_file_tabs();
             // Nothing of a PC's: no working root, no groups to reopen.
             monun_ui_egui::projects::detach(&mut app);
@@ -39,11 +48,22 @@ fn android_main(android: AndroidApp) {
             let cache = data.clone().unwrap_or_else(std::env::temp_dir).join("github");
             app.github = Some(github::State::new(settings, cache));
             SheetApp::setup_context_for_language(&cc.egui_ctx, app.ui.dark, app.ui.language);
+            cc.egui_ctx.add_plugin(CopyOut);
             Ok(Box::new(Shell { app, android, insets: None, data, wide: None }))
         }),
     );
     if let Err(e) = result {
         log::error!("monun: {e}");
+    }
+}
+
+/// What the app asks of Android: its clipboard (cells copied with their HTML, as on a PC).
+fn services() -> Services {
+    Services {
+        copy_html: Some(Box::new(clipboard::set_html)),
+        paste_html: Some(Box::new(clipboard::html)),
+        paste_text: Some(Box::new(clipboard::text)),
+        ..Services::default()
     }
 }
 
@@ -98,6 +118,7 @@ impl Shell {
 
 impl eframe::App for Shell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        monun_ui_egui::clipboard_keys::translate(&mut raw.events, clipboard::text);
         self.app.raw_input_hook(ctx, raw);
         let Some(bars) = self.bars() else { return };
         if self.insets != Some(bars) {
@@ -138,5 +159,24 @@ impl eframe::App for Shell {
         ui.painter().rect_filled(status, 0.0, monun_ui_egui::theme::Tokens::get(ui.ctx()).accent);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room));
         self.app.ui(&mut inner);
+    }
+}
+
+/// Writes what each pass copied (`OutputCommand::CopyText`: a text field's or a label's
+/// selection, cells as text) to Android's clipboard; egui-winit keeps it only in the app. As an
+/// output hook it sees the pass's whole output, a label's copy made as the pass ends too.
+struct CopyOut;
+
+impl egui::Plugin for CopyOut {
+    fn debug_name(&self) -> &'static str {
+        "monun.android_clipboard"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                let _ = clipboard::set_text(text);
+            }
+        }
     }
 }
