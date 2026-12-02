@@ -2126,6 +2126,8 @@ const MORE: &[(&str, &str)] = &[
     ("(only its start: the answer is too long)", "(응답이 너무 길어 앞부분만 받았습니다)"),
     ("Copy the answer", "응답 복사"),
     ("Saves the PDF the server answered", "서버가 보낸 PDF를 파일로 저장합니다"),
+    ("Fit Page", "쪽 맞춤"),
+    ("Show a whole page in the window", "쪽 하나가 창에 다 보이게 맞춤"),
     ("The PDF couldn't be saved.", "PDF를 저장하지 못했습니다."),
     ("Only its start shows here; Copy takes it all.", "앞부분만 표시했습니다. 복사하면 전체가 복사됩니다."),
     ("from the folder", "폴더에서"),

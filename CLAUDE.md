@@ -85,7 +85,8 @@ and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROI
   variables (`group_folders::Folder::vars`, the innermost first), the file's and the request's own
   `@Name = value`; the folders' headers go too. `send.rs` sends on a thread with `ureq` (rustls,
   certificates by Windows' store through the platform verifier; an answer that is a PDF is drawn in its
-  body from its bytes (`api_view::pdf`, `pdf_view::Preview`: no file), and Save As keeps it;
+  body from its bytes (`api_view::pdf`, `pdf_view::Preview`: no file; a whole page, the width or its
+  own zoom, `pdf_view::Fit`, not the tab's), and Save As keeps it;
   `=3.5.1`, the version WordCraft's font store builds).
 - GitHub viewer (the Android app's start page): `crates/ui-egui/src/github.rs` (feature `github`,
   `SheetApp::github`, `None` on the desktop). It lists a repository with `git/trees`, fetches a file

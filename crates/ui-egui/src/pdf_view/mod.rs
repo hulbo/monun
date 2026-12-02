@@ -16,7 +16,7 @@ mod preview;
 mod render;
 mod text;
 
-pub use preview::Preview;
+pub use preview::{Fit, Preview};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};

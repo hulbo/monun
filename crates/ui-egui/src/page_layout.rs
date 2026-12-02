@@ -77,6 +77,14 @@ pub(crate) fn fit_scale(sizes: &[[f32; 2]], spread: bool, width: f32) -> Option<
         .map(|s| s.max(0.01))
 }
 
+/// The scale (egui points per PDF point) that shows every page whole, one across, in `room` less
+/// the margins: Fit Page. `None` without pages.
+#[cfg(feature = "pdf")]
+pub(crate) fn page_fit_scale(sizes: &[[f32; 2]], room: Vec2) -> Option<f32> {
+    let (w, h) = (room.x - 2.0 * MARGIN, room.y - 2.0 * MARGIN);
+    sizes.iter().map(|s| (w / s[0].max(1.0)).min(h / s[1].max(1.0))).reduce(f32::min).map(|s| s.max(0.01))
+}
+
 impl Layout {
     /// The index of the first row whose bottom is at or below `y`.
     fn row_from(&self, y: f32) -> usize {
@@ -172,6 +180,21 @@ mod tests {
         let l = lay_out(&[A4, A4], s, true, 1000.0);
         assert!((l.pages[1].right() - (1000.0 - MARGIN)).abs() < 0.01);
         assert_eq!(fit_scale(&[], false, 1000.0), None);
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn fit_page_shows_the_largest_page_whole() {
+        // A wide room: the height decides.
+        let s = page_fit_scale(&[A4, A4], vec2(2000.0, 600.0)).unwrap();
+        let l = lay_out(&[A4, A4], s, false, 2000.0);
+        assert!((l.pages[0].height() - (600.0 - 2.0 * MARGIN)).abs() < 0.01);
+        // A narrow one: the width.
+        let s = page_fit_scale(&[A4, [842.0, 595.0]], vec2(500.0, 2000.0)).unwrap();
+        let l = lay_out(&[A4, [842.0, 595.0]], s, false, 500.0);
+        assert!((l.pages[1].width() - (500.0 - 2.0 * MARGIN)).abs() < 0.01);
+        assert!(l.pages[0].width() < l.pages[1].width());
+        assert_eq!(page_fit_scale(&[], vec2(500.0, 500.0)), None);
     }
 
     #[test]

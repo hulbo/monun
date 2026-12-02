@@ -88,6 +88,31 @@ struct Tab {
     var_menu: Option<VarClick>,
     /// The answer's PDF drawn in its body, from its bytes (made as it first shows).
     preview: Option<crate::pdf_view::Preview>,
+    /// How its pages are sized (a whole page at first), and at what zoom when not fitted. Its own,
+    /// not the tab's: the file's text keeps the status bar's.
+    pdf: PdfSize,
+}
+
+/// How the answer's PDF is sized: fitted, or at its zoom; the zoom it last showed at; Ctrl+wheel's
+/// turn not yet a step (notches, and when).
+#[derive(Clone, Copy, Debug, Default)]
+struct PdfSize {
+    fit: crate::pdf_view::Fit,
+    zoom: Option<u16>,
+    shown: Option<u16>,
+    wheel: (f32, f64),
+}
+
+impl PdfSize {
+    /// The zoom (percent) it is set to when not fitted.
+    fn zoom(&self) -> u16 {
+        self.zoom.unwrap_or(100).clamp(10, 400)
+    }
+
+    /// The zoom it shows at: the fit's, last drawn, or its own.
+    fn shown(&self) -> u16 {
+        self.shown.unwrap_or_else(|| self.zoom())
+    }
 }
 
 /// What an answer's body is shown as.
@@ -280,6 +305,8 @@ enum Act {
     UseVar(String, Vec<(u64, usize, bool)>),
     /// The answer's PDF saved where Save As says.
     SavePdf,
+    /// The answer's PDF fitted so, or (with `Fit::Off`) at that zoom.
+    PdfSize(crate::pdf_view::Fit, u16),
 }
 
 /// Puts `(name, value)` in `list`, over one of that name (`ci`: regardless of case).
@@ -395,6 +422,12 @@ fn ready(scope: &Scope, file_vars: &[(String, String)], (req, base): (&Request, 
 /// How many pages the PDF the answer of `uid` brought shows in its body, once read.
 pub fn preview_pages(app: &SheetApp, uid: u64) -> Option<usize> {
     app.api.tabs.get(&uid)?.preview.as_ref()?.pages()
+}
+
+/// How the answer's PDF of `uid` is sized, and the zoom (percent) it last showed at.
+pub fn preview_zoom(app: &SheetApp, uid: u64) -> Option<(crate::pdf_view::Fit, u16)> {
+    let tab = app.api.tabs.get(&uid)?;
+    Some((tab.pdf.fit, tab.pdf.shown?))
 }
 
 /// Whether the tab of `uid` shows its file's text.
@@ -647,9 +680,15 @@ pub fn show(app: &mut SheetApp, outer: &mut Ui, (uid, sheet): (u64, usize)) {
     if let (None, Some(pdf)) = (&preview, pdf) {
         preview = Some(crate::pdf_view::Preview::new(pdf.bytes.clone(), &ctx));
     }
-    answer(ui, (uid, lang, &t), call, (&mut answer_view, &mut look), preview.as_mut(), &mut acts);
+    let mut pdf_size = app.api.tabs.get(&uid).map(|tab| tab.pdf).unwrap_or_default();
+    let mut pdf_area = None;
+    answer(ui, (uid, lang, &t), call, (&mut answer_view, &mut look), (preview.as_mut(), &mut pdf_size, &mut pdf_area), &mut acts);
+    if let Some(area) = pdf_area {
+        wheel_zoom(ui, area, &mut pdf_size, &mut acts);
+    }
     if let Some(tab) = app.api.tabs.get_mut(&uid) {
         tab.preview = preview;
+        tab.pdf = pdf_size;
     }
     // A click on a `{{…}}` (or Ctrl+Space) lists the variables; an edit closes the list (but for
     // one typed, which it follows), and a switch its field didn't take (it went out of view) is
@@ -733,6 +772,13 @@ fn finish(app: &mut SheetApp, uid: u64, (text, edited): (&str, Option<(String, u
                 crate::groups::persist(app);
             }
             Act::SavePdf => save_pdf(app, uid),
+            Act::PdfSize(fit, zoom) => {
+                let size = &mut app.api.tabs.entry(uid).or_default().pdf;
+                size.fit = fit;
+                if fit == crate::pdf_view::Fit::Off {
+                    size.zoom = Some(zoom.clamp(10, 400));
+                }
+            }
             Act::Pick(i) => {
                 let tab = app.api.tabs.entry(uid).or_default();
                 tab.request = i;
@@ -1501,7 +1547,7 @@ fn answer(
     (uid, lang, t): (u64, crate::i18n::Language, &Tokens),
     call: Option<&Call>,
     (view, look): (&mut AnswerView, &mut Look),
-    preview: Option<&mut crate::pdf_view::Preview>,
+    (preview, size, area): (Option<&mut crate::pdf_view::Preview>, &mut PdfSize, &mut Option<egui::Rect>),
     acts: &mut Vec<Act>,
 ) {
     let Some(call) = call else {
@@ -1557,6 +1603,9 @@ fn answer(
                 if ui.button(lang.tr("Save As…")).on_hover_text(lang.tr("Saves the PDF the server answered")).clicked() {
                     acts.push(Act::SavePdf);
                 }
+                ui.add_space(8.0);
+                pdf_sizes(ui, lang, size, acts);
+                ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(format!("PDF · {}", pdf.name)).color(t.text_dim)).truncate());
                 return;
             }
@@ -1586,7 +1635,9 @@ fn answer(
     match view {
         AnswerView::Body if shown.pdf.is_some() => {
             if let Some(p) = preview {
-                p.show(ui, lang);
+                *area = Some(ui.available_rect_before_wrap());
+                let fitted = p.show(ui, lang, (size.zoom(), size.fit));
+                size.shown = Some(fitted.unwrap_or_else(|| size.zoom()));
             }
         }
         AnswerView::Body => code_view(ui, (uid, t), text, format.lang(), look.wrap, lang),
@@ -1601,6 +1652,61 @@ fn answer(
                 });
             });
         }
+    }
+}
+
+/// The answer's PDF's sizes, right to left: Fit Width, Fit Page, then Zoom In, the zoom it shows
+/// at and Zoom Out, each a step of Ctrl+wheel's. A fit clicked again leaves the zoom as it shows.
+fn pdf_sizes(ui: &mut Ui, lang: crate::i18n::Language, size: &PdfSize, acts: &mut Vec<Act>) {
+    use crate::pdf_view::Fit;
+    let shown = size.shown();
+    for (fit, label, tip) in
+        [(Fit::Width, "Fit Width", "Make the pages as wide as the window"), (Fit::Page, "Fit Page", "Show a whole page in the window")]
+    {
+        let on = size.fit == fit;
+        if ui.add(egui::Button::selectable(on, lang.tr(label))).on_hover_text(lang.tr(tip)).clicked() {
+            acts.push(Act::PdfSize(if on { Fit::Off } else { fit }, shown));
+        }
+    }
+    ui.add_space(6.0);
+    if ui.button("+").on_hover_text(lang.tr("Zoom In")).clicked() {
+        acts.push(Act::PdfSize(Fit::Off, crate::grid::wheel_zoom_step(shown, true)));
+    }
+    ui.add(egui::Label::new(format!("{shown}%")).selectable(false));
+    if ui.button("−").on_hover_text(lang.tr("Zoom Out")).clicked() {
+        acts.push(Act::PdfSize(Fit::Off, crate::grid::wheel_zoom_step(shown, false)));
+    }
+}
+
+/// Ctrl+wheel over the answer's PDF (in `area`): each whole notch steps the zoom as a sheet's does
+/// (a step once 60% of a notch has turned, the rest kept for the next).
+fn wheel_zoom(ui: &Ui, area: egui::Rect, size: &mut PdfSize, acts: &mut Vec<Act>) {
+    let (delta, now) = ui.input(|i| (i.zoom_delta(), i.time));
+    if delta == 1.0 || !ui.rect_contains_pointer(area) {
+        return;
+    }
+    let notch = ui.ctx().options(|o| o.input_options.scroll_zoom_speed * o.input_options.line_scroll_speed);
+    let turned = delta.ln() / notch;
+    let (mut notches, when) = size.wheel;
+    if now - when > 0.75 {
+        notches = 0.0;
+    }
+    if turned.is_finite() {
+        notches = (notches + turned).clamp(-32.0, 32.0);
+    }
+    let from = size.shown();
+    let mut z = from;
+    while notches >= 0.6 {
+        z = crate::grid::wheel_zoom_step(z, true);
+        notches -= 1.0;
+    }
+    while notches <= -0.6 {
+        z = crate::grid::wheel_zoom_step(z, false);
+        notches += 1.0;
+    }
+    size.wheel = (notches, now);
+    if z != from {
+        acts.push(Act::PdfSize(crate::pdf_view::Fit::Off, z));
     }
 }
 

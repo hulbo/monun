@@ -214,6 +214,56 @@ fn a_pdf_answer_shows_its_pages_in_the_body_and_saves_by_the_name_the_request_gi
 }
 
 #[test]
+fn a_pdf_answer_shows_a_whole_page_then_as_wide_or_as_zoomed_as_asked() {
+    use monun_ui_egui::pdf_view::Fit;
+    let (port, _got) = serve_raw("Content-Type: application/pdf\r\n".into(), one_page_pdf());
+    let path = file("pdf-zoom", "report.http", &format!("GET http://127.0.0.1:{port}/receipt.pdf\n"));
+    let mut h = harness(&path, |_| {});
+    send_and_wait(&mut h, "200 OK");
+    let uid = h.state().session.active().unwrap().uid;
+    let size = |h: &mut H| {
+        for _ in 0..200 {
+            h.run_steps(1);
+            if monun_ui_egui::api_view::preview_pages(h.state(), uid).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.run_steps(2);
+        monun_ui_egui::api_view::preview_zoom(h.state(), uid).unwrap()
+    };
+    // A whole page at first; the room is wide, so Fit Width makes it larger.
+    let (fit, page) = size(&mut h);
+    assert_eq!(fit, Fit::Page);
+    h.get_by_label("Fit Width").click();
+    let (fit, wide) = size(&mut h);
+    assert_eq!(fit, Fit::Width);
+    assert!(wide > page, "{wide}% as wide, {page}% a whole page");
+    assert!(h.query_by_label(&format!("{wide}%")).is_some());
+    // Zoom In steps from the zoom it shows at, as Ctrl+wheel does, and ends the fit.
+    h.get_by_label("+").click();
+    assert_eq!(size(&mut h), (Fit::Off, monun_ui_egui::grid::wheel_zoom_step(wide, true)));
+    // Ctrl+wheel over the pages: two notches out.
+    let at = h.get_by_label(&format!("{}%", monun_ui_egui::grid::wheel_zoom_step(wide, true))).rect().center() + egui::vec2(-300.0, 120.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, -2.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+    });
+    let out = (0..2).fold(monun_ui_egui::grid::wheel_zoom_step(wide, true), |z, _| monun_ui_egui::grid::wheel_zoom_step(z, false));
+    assert_eq!(size(&mut h), (Fit::Off, out));
+    // The tab's own zoom (the file's text's) stays as it was.
+    assert_eq!(h.state().session.active().unwrap().wb.active().unwrap().zoom, 100);
+    // Fit Page again: a whole page as before.
+    h.get_by_label("Fit Page").click();
+    assert_eq!(size(&mut h), (Fit::Page, page));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_variable_without_a_value_keeps_the_request_from_going() {
     let path = file("missing", "a.http", "GET https://{{Domain}}/v1/{{Nope}}\n");
     let mut h = harness(&path, |app| {
