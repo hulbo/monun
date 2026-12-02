@@ -363,7 +363,8 @@ fn a_body_is_chosen_the_ways_postman_offers_and_goes_so() {
     );
     send_and_wait(&mut h, "200 OK");
     let request = got.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(request.to_ascii_lowercase().contains("\r\ncontent-type: application/x-www-form-urlencoded\r\n"), "{request}");
+    // The file names no charset; what goes says UTF-8, as its fields are.
+    assert!(request.to_ascii_lowercase().contains("\r\ncontent-type: application/x-www-form-urlencoded; charset=utf-8\r\n"), "{request}");
     assert!(request.ends_with("\r\n\r\nname=Kim+Lee%261"), "{request}");
     // The XML answer laid out, a tag a line.
     assert!(

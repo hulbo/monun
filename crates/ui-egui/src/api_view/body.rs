@@ -102,6 +102,11 @@ pub fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
     r.headers.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
+/// Whether a `Content-Type` names its charset (`…; charset=…`).
+fn names_charset(content_type: &str) -> bool {
+    content_type.split(';').skip(1).any(|p| p.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("charset")))
+}
+
 /// Sets the header `name` to `value` (in place, or added), or takes it out (`None`).
 pub fn set_header(r: &mut Request, name: &str, value: Option<&str>) {
     match value {
@@ -366,6 +371,12 @@ pub fn payload(r: &Request, read: &mut dyn FnMut(&str) -> String, base: Option<&
             Payload::Text(read(&r.body))
         }
         BodyKind::UrlEncoded => {
+            // Its fields go as UTF-8, and a type naming no charset says so (as jQuery's and
+            // Spring's forms do): a server reading a form as ISO-8859-1 by default (Tomcat's)
+            // otherwise garbles every letter past ASCII. One the request names stays.
+            if let Some(ct) = header(r, "Content-Type").filter(|ct| !names_charset(ct)) {
+                put("Content-Type", Some(&format!("{}; charset=UTF-8", ct.trim().trim_end_matches(';').trim_end())));
+            }
             let pairs: Vec<String> = pairs(&r.body).iter().map(|(k, v)| format!("{}={}", form_encode(&read(k)), form_encode(&read(v)))).collect();
             Payload::Text(pairs.join("&"))
         }
@@ -543,9 +554,14 @@ mod tests {
                 "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\n7\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nA\r\n--{BOUNDARY}--\r\n"
             )
         );
-        // Urlencoded: encoded as it goes.
-        let (p, _) = payload(&req(&[("Content-Type", "application/x-www-form-urlencoded")], "name=김 {{Id}}&x=1"), &mut read, None).unwrap();
+        // Urlencoded: encoded as it goes, as UTF-8, which its type says unless it names a charset.
+        let (p, headers) = payload(&req(&[("Content-Type", "application/x-www-form-urlencoded")], "name=김 {{Id}}&x=1"), &mut read, None).unwrap();
         assert_eq!(p, Payload::Text("name=%EA%B9%80+7&x=1".into()));
+        assert_eq!(headers, [("Content-Type".to_string(), "application/x-www-form-urlencoded; charset=UTF-8".to_string())]);
+        for named in ["application/x-www-form-urlencoded;charset=utf-8", "application/x-www-form-urlencoded; Charset=EUC-KR"] {
+            let (_, headers) = payload(&req(&[("Content-Type", named)], "a=1"), &mut read, None).unwrap();
+            assert_eq!(headers, [("Content-Type".to_string(), named.to_string())], "kept as named");
+        }
         // A raw body naming no type goes with the one it reads as.
         let (p, headers) = payload(&req(&[], "<a>{{Id}}</a>"), &mut read, None).unwrap();
         assert_eq!((p, headers), (Payload::Text("<a>7</a>".into()), vec![("Content-Type".to_string(), "application/xml".to_string())]));
