@@ -175,7 +175,8 @@ impl SheetApp {
         self.guard_window_close(ctx);
         // Files read asynchronously (web file picker, dropped files).
         self.poll_async_opens();
-        // A GitHub repository's listing, files and projects (the Android app's).
+        // A GitHub repository's listing, files, projects and uploads (the Android app's), and its
+        // copies made writable on a wide window or read-only.
         crate::github::tick(self, ctx);
         let saves = now_ms();
         self.autosave(ctx);
@@ -339,6 +340,7 @@ impl SheetApp {
         dialogs::show(self, &ctx);
         macro_ui::forget_closed_editor(self);
         macro_ui::question_box(self, &ctx);
+        crate::github::dialog(self, &ctx);
         widgets::message_box(self, &ctx);
         widgets::toast(self, &ctx);
         crate::field_menu::show(self, &ctx);

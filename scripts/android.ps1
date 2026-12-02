@@ -1,7 +1,7 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-모눈 안드로이드 앱(조회용)을 빌드해 USB로 연결한 폰(또는 에뮬레이터)에 설치하고 실행합니다.
+모눈 안드로이드 앱을 빌드해 USB로 연결한 폰(또는 에뮬레이터)에 설치하고 실행합니다.
 
 .DESCRIPTION
   1. 확인: Android SDK, JDK 17, NDK r27c, 플랫폼 34, Rust 안드로이드 대상, cargo-apk.

@@ -1,7 +1,11 @@
-//! A GitHub repository's files to read (the Android app's, `SheetApp::github`): its folders listed
-//! in the start page's place, a file tapped copied to the device and opened read-only
-//! ([`monun_engine::DocState::read_only`]). Nothing is ever sent back: the token needs no more
-//! than Contents: read on the one repository.
+//! A GitHub repository's files (the Android app's, `SheetApp::github`): its folders listed in the
+//! start page's place, a file tapped copied to the device and opened. On a wide window (Samsung
+//! DeX, a tablet: [`State::editable`]) the copy may be changed and saved, and Upload to GitHub
+//! ([`ask_upload`]) sends it back as one commit of that one file: the contents API's `PUT` over
+//! the blob it was downloaded as ([`Origin::sha`]), so a change made on GitHub since is never
+//! overwritten. On a phone's narrow screen the copy opens read-only
+//! ([`monun_engine::DocState::read_only`]). Reading needs a token with Contents: read on the one
+//! repository; uploading, Contents: read and write.
 //!
 //! A repository that is a working root folder of 모눈's on a PC keeps its projects in `.monun`
 //! ([`crate::projects`]): they are fetched with the listing into the folder standing for the
@@ -10,6 +14,7 @@
 //! they are tapped, and one the repository doesn't have (a file on a PC's disk) is listed dimmed
 //! and can't be picked, with no message and nothing taken out of the group.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +27,7 @@ use serde_json::{Value as Json, json};
 use crate::SheetApp;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets::icon_button;
+use crate::widgets::{DialogButton, dialog_buttons, icon_button};
 
 /// GitHub's REST API.
 pub const API: &str = "https://api.github.com";
@@ -37,8 +42,18 @@ const TREE_MAX: u64 = 50 * 1024 * 1024;
 #[cfg(feature = "github")]
 const TIMEOUT: Duration = Duration::from_secs(90);
 
+/// The longest an upload may take (a large file on a phone's network).
+#[cfg(feature = "github")]
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// How many files a search lists.
 const FOUND_MAX: usize = 200;
+
+/// Where the copies' origins are kept, in the copies' folder.
+const ORIGINS: &str = "copies.json";
+
+/// What an upload over a change made on GitHub comes back with ([`Step::Conflict`] says it).
+const CONFLICT: &str = "The file changed on GitHub.";
 
 /// The repository read and the token it is read with, kept on the device (by the app's shell).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +101,45 @@ impl Entry {
     }
 }
 
+/// Where a copy on the device came from: the repository's file, and the blob GitHub had when it
+/// was downloaded or last uploaded (what an upload replaces).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Origin {
+    pub owner: String,
+    pub repo: String,
+    pub branch: String,
+    /// From the repository's top.
+    pub path: String,
+    /// Its blob's name ([`blob_sha`]).
+    pub sha: String,
+}
+
+impl Origin {
+    fn new(place: &Settings, path: &str, sha: String) -> Origin {
+        Origin { owner: place.owner.trim().into(), repo: place.repo.trim().into(), branch: place.branch().into(), path: path.into(), sha }
+    }
+
+    /// Its repository and branch, as settings without a token (the settings' own is sent).
+    fn place(&self) -> Settings {
+        Settings { owner: self.owner.clone(), repo: self.repo.clone(), branch: self.branch.clone(), ..Settings::default() }
+    }
+
+    /// Its file's name, without the folders it is in.
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+/// Git's name for a file holding `bytes`, as GitHub's API gives it: the SHA-1 of its blob.
+pub fn blob_sha(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Why something couldn't be read: a sentence the page translates, `{detail}` in it replaced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fail {
@@ -110,10 +164,35 @@ type Slot<T> = Arc<Mutex<Option<Result<T, Fail>>>>;
 /// A file fetched: its path in the repository and its contents.
 type Fetched = (String, Vec<u8>);
 
-/// What is being fetched: the listing, or one file (its path).
+/// What is being fetched: the listing, or one file (its repository and path).
 enum Job {
     Tree(Slot<(Vec<Entry>, bool)>),
-    File(String, Slot<Vec<u8>>),
+    File(Settings, String, Slot<Vec<u8>>),
+}
+
+/// Upload to GitHub, asked for the copy in front.
+struct Upload {
+    /// The copy's path on the device, and where it came from.
+    copy: String,
+    origin: Origin,
+    /// The commit's message, as typed.
+    message: String,
+    step: Step,
+}
+
+/// Where an upload is.
+enum Step {
+    /// The commit's message is asked for.
+    Asking,
+    /// On its way; what comes back is the name GitHub gave the blob sent.
+    Sending(Slot<String>),
+    /// The copy is as GitHub has it: nothing to send.
+    Same,
+    /// The file changed on GitHub since the copy was downloaded: nothing was sent.
+    Conflict,
+    /// The file is downloaded again, over the copy.
+    Fetching,
+    Failed(Fail),
 }
 
 /// The browser: where it reads from, what it has listed, what it is fetching.
@@ -127,6 +206,9 @@ pub struct State {
     pub browsing: bool,
     /// The settings changed: the shell keeps them, then clears this.
     pub changed: bool,
+    /// Copies may be changed, saved and uploaded: the window is wide (Samsung DeX, a tablet; the
+    /// shell says). Otherwise they open read-only.
+    pub editable: bool,
     /// The settings' form shows, with what is typed in it.
     editing: bool,
     draft: Settings,
@@ -143,6 +225,12 @@ pub struct State {
     /// first time ([`take_projects`]).
     projects_seen: bool,
     error: Option<Fail>,
+    /// Where each copy came from, by its path on the device (kept in [`ORIGINS`]).
+    origins: BTreeMap<String, Origin>,
+    /// A file tapped whose copy holds changes not uploaded: whether to open the copy or download
+    /// the file again is asked first.
+    held: Option<String>,
+    upload: Option<Upload>,
 }
 
 impl State {
@@ -156,10 +244,12 @@ impl State {
             editing: !settings.ready(),
             draft: settings.clone(),
             settings,
+            origins: load_origins(&cache),
             cache,
             api,
             browsing: false,
             changed: false,
+            editable: false,
             tree: None,
             truncated: false,
             folder: String::new(),
@@ -168,12 +258,24 @@ impl State {
             projects_job: None,
             projects_seen: false,
             error: None,
+            held: None,
+            upload: None,
         }
     }
 
     /// Whether a listing or a file is on its way.
     pub fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Where the copy at `copy` (its path on the device) came from, if it is one.
+    pub fn origin(&self, copy: &str) -> Option<&Origin> {
+        self.origins.get(copy)
+    }
+
+    /// Whether Upload to GitHub's dialog shows.
+    pub fn uploading(&self) -> bool {
+        self.upload.is_some()
     }
 
     /// Reads the repository's list of files again, on a thread.
@@ -187,15 +289,13 @@ impl State {
         }
     }
 
-    /// Fetches the file `path`, on a thread.
-    fn fetch(&mut self, path: &str, ctx: &egui::Context) {
+    /// Fetches the file `path` of the repository `place`, on a thread.
+    fn fetch(&mut self, place: Settings, path: &str, ctx: &egui::Context) -> Result<(), Fail> {
         let slot: Slot<Vec<u8>> = Arc::default();
-        let (url, token) = (file_url(&self.api, &self.settings, path), self.settings.token.clone());
-        let fetch = move || get(&url, &token, "application/vnd.github.raw+json", FILE_MAX);
-        self.error = spawn(slot.clone(), ctx.clone(), fetch).err();
-        if self.error.is_none() {
-            self.job = Some(Job::File(path.to_string(), slot));
-        }
+        let (url, token) = (file_url(&self.api, &place, path), self.settings.token.clone());
+        spawn(slot.clone(), ctx.clone(), move || get(&url, &token, "application/vnd.github.raw+json", FILE_MAX))?;
+        self.job = Some(Job::File(place, path.to_string(), slot));
+        Ok(())
     }
 
     /// Fetches the repository's projects (their `paths`), on a thread.
@@ -213,6 +313,24 @@ impl State {
             Err(e) => self.error = Some(e),
         }
     }
+
+    /// Keeps where the copies came from, beside them.
+    fn keep_origins(&self) {
+        let written = serde_json::to_vec_pretty(&self.origins).map_err(|e| e.to_string()).and_then(|bytes| {
+            std::fs::create_dir_all(&self.cache).and_then(|()| std::fs::write(self.cache.join(ORIGINS), bytes)).map_err(|e| e.to_string())
+        });
+        if let Err(e) = written {
+            log::warn!("{ORIGINS}: {e}");
+        }
+    }
+}
+
+/// Where the copies in `cache` came from, as last kept.
+fn load_origins(cache: &Path) -> BTreeMap<String, Origin> {
+    std::fs::read(cache.join(ORIGINS))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| log::warn!("{ORIGINS}: {e}")).ok())
+        .unwrap_or_default()
 }
 
 /// Runs `fetch` on a thread of its own, its result put in `slot`, then repaints.
@@ -245,10 +363,15 @@ pub fn tree_url(api: &str, s: &Settings) -> String {
     format!("{}/repos/{}/{}/git/trees/{}?recursive=1", api.trim_end_matches('/'), enc(s.owner.trim()), enc(s.repo.trim()), enc(s.branch()))
 }
 
-/// One file's content, as it is (`contents`, read raw).
-pub fn file_url(api: &str, s: &Settings, path: &str) -> String {
+/// One file of the repository (`contents`): what an upload `PUT`s to.
+pub fn contents_url(api: &str, s: &Settings, path: &str) -> String {
     let path: Vec<String> = path.split('/').map(enc).collect();
-    format!("{}/repos/{}/{}/contents/{}?ref={}", api.trim_end_matches('/'), enc(s.owner.trim()), enc(s.repo.trim()), path.join("/"), enc(s.branch()))
+    format!("{}/repos/{}/{}/contents/{}", api.trim_end_matches('/'), enc(s.owner.trim()), enc(s.repo.trim()), path.join("/"))
+}
+
+/// One file's content on the branch, as it is (`contents`, read raw).
+pub fn file_url(api: &str, s: &Settings, path: &str) -> String {
+    format!("{}?ref={}", contents_url(api, s, path), enc(s.branch()))
 }
 
 /// The files and folders of a `git/trees` answer, and whether GitHub cut it short.
@@ -311,46 +434,121 @@ pub fn copy_path(cache: &Path, s: &Settings, path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// GETs `url` with `token` (when there is one), what GitHub answers within `limit` bytes.
+/// What GitHub's answer `status` with `body` means: the body, or why not. `writing`: the answer
+/// to an upload, where 403 is a token that may only read and 409 (or 422 about the blob) a change
+/// made on GitHub since the copy was downloaded.
 #[cfg(feature = "github")]
-fn get(url: &str, token: &str, accept: &str, limit: u64) -> Result<Vec<u8>, Fail> {
+fn judge(status: u16, body: Vec<u8>, writing: bool) -> Result<Vec<u8>, Fail> {
+    if (200..300).contains(&status) {
+        return Ok(body);
+    }
+    let said =
+        serde_json::from_slice::<Json>(&body).ok().and_then(|j| j.get("message").and_then(Json::as_str).map(str::to_string)).unwrap_or_default();
+    // GitHub says "<path> does not match <sha>"; a branch's rules (a pull request required) are
+    // a 409 too, and say so.
+    let stale = said.is_empty() || said.contains("does not match") || said.to_lowercase().contains("sha");
+    Err(match status {
+        401 => Fail::new("GitHub refused the token: check it and when it expires.", ""),
+        403 if writing => Fail::new("GitHub refused to write: the token needs Contents: Read and write on this repository ({detail}).", said),
+        404 => Fail::new("Not found: check the owner, repository and branch, and that the token may read the repository.", ""),
+        409 | 422 if writing && stale => Fail::new(CONFLICT, ""),
+        _ => Fail::new("GitHub answered {detail}.", format!("{status} {said}").trim_end().to_string()),
+    })
+}
+
+/// The blob's name GitHub gave the file an upload wrote (`content.sha` of its answer).
+fn uploaded(body: &[u8]) -> Option<String> {
+    let j: Json = serde_json::from_slice(body).ok()?;
+    Some(j.get("content")?.get("sha")?.as_str()?.to_string())
+}
+
+/// The version of GitHub's REST API asked for.
+#[cfg(feature = "github")]
+const API_VERSION: &str = "2022-11-28";
+
+/// An agent for GitHub, giving up after `timeout`.
+#[cfg(feature = "github")]
+fn agent(timeout: Duration) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     // Android has no certificate store rustls reads without Java: the ones built in (Mozilla's).
     let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
     let tls = TlsConfig::builder().provider(TlsProvider::Rustls).root_certs(roots).build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .timeout_global(Some(TIMEOUT))
+        .timeout_global(Some(timeout))
         .user_agent(concat!("Monun/", env!("CARGO_PKG_VERSION")))
         .build()
-        .into();
-    let mut req = agent.get(url).header("Accept", accept).header("X-GitHub-Api-Version", "2022-11-28");
-    if !token.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", token.trim()));
-    }
-    let mut answer = req.call().map_err(|e| Fail::new("No answer from GitHub ({detail}).", e.to_string()))?;
+        .into()
+}
+
+/// The `Authorization` header's value for `token`, if there is one.
+#[cfg(feature = "github")]
+fn bearer(token: &str) -> Option<String> {
+    let token = token.trim();
+    (!token.is_empty()).then(|| format!("Bearer {token}"))
+}
+
+/// What GitHub answered, within `limit` bytes, judged ([`judge`]).
+#[cfg(feature = "github")]
+fn answered(answer: Result<ureq::http::Response<ureq::Body>, ureq::Error>, limit: u64, writing: bool) -> Result<Vec<u8>, Fail> {
+    let mut answer = answer.map_err(|e| Fail::new("No answer from GitHub ({detail}).", e.to_string()))?;
     let status = answer.status().as_u16();
     let body = match answer.body_mut().with_config().limit(limit).read_to_vec() {
         Ok(b) => b,
         Err(ureq::Error::BodyExceedsLimit(_)) => return Err(Fail::new("The file is larger than 100 MB.", "")),
         Err(e) => return Err(Fail::new("No answer from GitHub ({detail}).", e.to_string())),
     };
-    match status {
-        200..=299 => Ok(body),
-        401 => Err(Fail::new("GitHub refused the token: check it and when it expires.", "")),
-        404 => Err(Fail::new("Not found: check the owner, repository and branch, and that the token may read the repository.", "")),
-        _ => {
-            let said = serde_json::from_slice::<Json>(&body).ok().and_then(|j| j.get("message").and_then(Json::as_str).map(str::to_string));
-            Err(Fail::new("GitHub answered {detail}.", format!("{status} {}", said.unwrap_or_default()).trim_end().to_string()))
-        }
+    judge(status, body, writing)
+}
+
+/// GETs `url` with `token` (when there is one), what GitHub answers within `limit` bytes.
+#[cfg(feature = "github")]
+fn get(url: &str, token: &str, accept: &str, limit: u64) -> Result<Vec<u8>, Fail> {
+    let mut req = agent(TIMEOUT).get(url).header("Accept", accept).header("X-GitHub-Api-Version", API_VERSION);
+    if let Some(auth) = bearer(token) {
+        req = req.header("Authorization", auth);
     }
+    answered(req.call(), limit, false)
+}
+
+/// PUTs `body` (JSON) to `url` with `token`: an upload. What GitHub answers.
+#[cfg(feature = "github")]
+fn put(url: &str, token: &str, body: &Json) -> Result<Vec<u8>, Fail> {
+    let bytes = serde_json::to_vec(body).map_err(|e| Fail::new("No answer from GitHub ({detail}).", e.to_string()))?;
+    let mut req = agent(UPLOAD_TIMEOUT)
+        .put(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", API_VERSION)
+        .header("Content-Type", "application/json");
+    if let Some(auth) = bearer(token) {
+        req = req.header("Authorization", auth);
+    }
+    answered(req.send(&bytes[..]), TREE_MAX, true)
 }
 
 /// Without the `github` feature nothing is read.
 #[cfg(not(feature = "github"))]
 fn get(_url: &str, _token: &str, _accept: &str, _limit: u64) -> Result<Vec<u8>, Fail> {
     Err(Fail::new("This build reads no repository.", ""))
+}
+
+/// Nor sent.
+#[cfg(not(feature = "github"))]
+fn put(_url: &str, _token: &str, _body: &Json) -> Result<Vec<u8>, Fail> {
+    Err(Fail::new("This build reads no repository.", ""))
+}
+
+/// Each frame: what the threads brought is taken in (a file asked for from the group panel or by
+/// Upload's dialog comes while the page isn't shown), and the copies open are made writable on a
+/// wide window, or read-only on a narrow one ([`sync_read_only`]).
+pub(crate) fn tick(app: &mut SheetApp, ctx: &egui::Context) {
+    if app.github.is_none() {
+        return;
+    }
+    poll(app, ctx);
+    poll_upload(app, ctx);
+    sync_read_only(app);
 }
 
 /// The repository's projects in `tree`: the files right in its `.monun` folder named `*.json`, as
@@ -372,7 +570,7 @@ fn project_files(tree: &[Entry]) -> Vec<String> {
 /// What a finished job brings.
 enum Done {
     Tree(Result<(Vec<Entry>, bool), Fail>),
-    File(String, Result<Vec<u8>, Fail>),
+    File(Settings, String, Result<Vec<u8>, Fail>),
 }
 
 /// Takes what a finished job brought: the listing kept (and the repository's projects fetched with
@@ -389,7 +587,7 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
     let Some(st) = app.github.as_mut() else { return };
     let done = match &st.job {
         Some(Job::Tree(s)) => taken(s).map(Done::Tree),
-        Some(Job::File(path, s)) => taken(s).map(|r| Done::File(path.clone(), r)),
+        Some(Job::File(place, path, s)) => taken(s).map(|r| Done::File(place.clone(), path.clone(), r)),
         None => None,
     };
     let Some(done) = done else {
@@ -399,6 +597,8 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
         return;
     };
     st.job = None;
+    // Downloading again after an upload refused ends the upload's dialog.
+    let again = st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Fetching));
     match done {
         Done::Tree(Ok((tree, cut))) => {
             // The folder shown stays, if it still is one.
@@ -414,8 +614,18 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
                 st.fetch_projects(projects, ctx);
             }
         }
-        Done::Tree(Err(e)) | Done::File(_, Err(e)) => st.error = Some(e),
-        Done::File(path, Ok(bytes)) => open_copy(app, &path, &bytes),
+        Done::File(_, _, Err(e)) if again => {
+            if let Some(up) = st.upload.as_mut() {
+                up.step = Step::Failed(e);
+            }
+        }
+        Done::Tree(Err(e)) | Done::File(_, _, Err(e)) => st.error = Some(e),
+        Done::File(place, path, Ok(bytes)) => {
+            if again {
+                st.upload = None;
+            }
+            open_copy(app, &place, &path, &bytes);
+        }
     }
 }
 
@@ -486,42 +696,85 @@ pub(crate) fn available(app: &SheetApp, path: &str) -> bool {
 }
 
 /// Opens the file `path` of a repository's project (its row tapped in the group panel): fetched,
-/// then opened as a copy to read. One the repository doesn't have does nothing.
+/// then opened as a copy, as a file tapped in the list is ([`tap`]). One the repository doesn't
+/// have does nothing.
 pub(crate) fn open_listed(app: &mut SheetApp, path: &str, ctx: &egui::Context) {
     let Some(rel) = repo_path(app, path) else { return };
     let lang = app.ui.language;
-    if let Some(st) = app.github.as_mut() {
-        st.fetch(&rel, ctx);
-    }
+    tap(app, &rel, ctx);
     let name = rel.rsplit('/').next().unwrap_or(&rel);
-    app.toast = Some((lang.tr("Opening {name}…").replace("{name}", name), crate::now_ms()));
+    let held = app.github.as_ref().is_some_and(|st| st.held.is_some());
+    if held {
+        // Its copy holds changes not uploaded: the list asks what to do.
+        if let Some(st) = app.github.as_mut() {
+            st.browsing = true;
+        }
+    } else {
+        app.toast = Some((lang.tr("Opening {name}…").replace("{name}", name), crate::now_ms()));
+    }
 }
 
-/// Each frame: what the threads brought is taken in (a file asked for from the group panel comes
-/// while the page isn't shown), and every copy open is read-only however it was opened (a group's
-/// files opened again with it).
-pub(crate) fn tick(app: &mut SheetApp, ctx: &egui::Context) {
-    let Some(cache) = app.github.as_ref().map(|st| st.cache.clone()) else { return };
-    poll(app, ctx);
-    let copies: Vec<u64> = app
+/// Takes what an upload brought: the copy's origin moved on to what was sent, or why not.
+fn poll_upload(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(st) = app.github.as_mut() else { return };
+    let Some(up) = st.upload.as_mut() else { return };
+    let result = match &up.step {
+        Step::Sending(slot) => taken(slot),
+        _ => return,
+    };
+    let Some(result) = result else {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        return;
+    };
+    match result {
+        Ok(sha) => {
+            let (copy, mut origin) = (up.copy.clone(), up.origin.clone());
+            origin.sha = sha;
+            st.upload = None;
+            // The list shows the file's new size.
+            let here = origin.owner == st.settings.owner.trim() && origin.repo == st.settings.repo.trim() && origin.branch == st.settings.branch();
+            if let (true, Some(tree), Ok(meta)) = (here, st.tree.as_mut(), std::fs::metadata(&copy))
+                && let Some(e) = tree.iter_mut().find(|e| e.path == origin.path)
+            {
+                e.size = meta.len();
+            }
+            st.origins.insert(copy, origin);
+            st.keep_origins();
+            app.toast = Some(("Uploaded to GitHub.".into(), crate::now_ms()));
+        }
+        Err(e) if e.sentence == CONFLICT => up.step = Step::Conflict,
+        Err(e) => up.step = Step::Failed(e),
+    }
+}
+
+/// Every copy open (a file in the copies' folder, however it was opened: a group's files open
+/// again with it) is read-only, but on a wide window one whose origin is known, which may be
+/// changed and uploaded. On a narrow window a copy being changed goes read-only once it is saved.
+fn sync_read_only(app: &mut SheetApp) {
+    let Some(st) = app.github.as_ref() else { return };
+    let flip: Vec<(u64, bool)> = app
         .session
         .documents()
         .iter()
-        .filter(|d| !d.read_only && d.path.as_deref().is_some_and(|p| Path::new(p).starts_with(&cache)))
-        .map(|d| d.uid)
+        .filter_map(|d| {
+            let path = d.path.as_deref().filter(|p| Path::new(p).starts_with(&st.cache))?;
+            let writable = st.editable && st.origins.contains_key(path);
+            let flip = if writable { d.read_only } else { !d.read_only && !d.is_dirty() };
+            flip.then_some((d.uid, !writable))
+        })
         .collect();
-    for uid in copies {
+    for (uid, read_only) in flip {
         if let Some(d) = app.session.document_mut(uid) {
-            d.read_only = true;
+            d.read_only = read_only;
         }
     }
 }
 
-/// Copies the file `path` (its `bytes`) to the device and opens the copy read-only, in place of
-/// an older copy of it open.
-fn open_copy(app: &mut SheetApp, path: &str, bytes: &[u8]) {
+/// Copies the file `path` of the repository `place` (its `bytes`) to the device and opens the
+/// copy, in place of an older copy of it open.
+fn open_copy(app: &mut SheetApp, place: &Settings, path: &str, bytes: &[u8]) {
     let Some(st) = app.github.as_mut() else { return };
-    let Some(copy) = copy_path(&st.cache, &st.settings, path) else {
+    let Some(copy) = copy_path(&st.cache, place, path) else {
         st.error = Some(Fail::new("This file's name can't be kept on the device.", ""));
         return;
     };
@@ -531,17 +784,207 @@ fn open_copy(app: &mut SheetApp, path: &str, bytes: &[u8]) {
         return;
     }
     let copy = copy.to_string_lossy().into_owned();
+    st.origins.insert(copy.clone(), Origin::new(place, path, blob_sha(bytes)));
+    st.keep_origins();
     let older: Vec<u64> = app.session.documents().iter().filter(|d| d.path.as_deref() == Some(copy.as_str())).map(|d| d.uid).collect();
     let windows: Vec<u64> = app.session.windows().iter().filter(|w| older.contains(&w.doc_uid)).map(|w| w.id).collect();
     for w in windows {
         let _ = app.run("window.close", json!({"window": w, "force": true}));
     }
-    app.open_path(&copy);
-    if let Some(d) = app.session.active_mut().filter(|d| d.path.as_deref() == Some(copy.as_str())) {
-        d.read_only = true;
+    open_here(app, &copy);
+}
+
+/// Opens the copy at `copy` (brought to the front, if it is open): writable on a wide window.
+fn open_here(app: &mut SheetApp, copy: &str) {
+    app.open_path(copy);
+    let editable = app.github.as_ref().is_some_and(|g| g.editable);
+    if let Some(d) = app.session.active_mut().filter(|d| d.path.as_deref() == Some(copy))
+        && !d.is_dirty()
+    {
+        d.read_only = !editable;
     }
     if let Some(st) = app.github.as_mut() {
         st.browsing = false;
+        st.held = None;
+    }
+}
+
+/// Whether the copy at `copy` holds changes not uploaded: its document's, not saved, or its
+/// file's, not as GitHub had it.
+fn changed_here(app: &SheetApp, copy: &str) -> bool {
+    let unsaved = app.session.documents().iter().any(|d| d.path.as_deref() == Some(copy) && d.is_dirty());
+    let Some(origin) = app.github.as_ref().and_then(|st| st.origins.get(copy)) else { return unsaved };
+    unsaved || std::fs::read(copy).is_ok_and(|bytes| blob_sha(&bytes) != origin.sha)
+}
+
+/// A file of the list tapped: downloaded and opened, unless its copy holds changes not uploaded
+/// (then whether to open the copy or download the file again is asked: [`State::held`]).
+fn tap(app: &mut SheetApp, path: &str, ctx: &egui::Context) {
+    let copy = app.github.as_ref().and_then(|st| copy_path(&st.cache, &st.settings, path)).map(|c| c.to_string_lossy().into_owned());
+    let held = copy.is_some_and(|c| changed_here(app, &c));
+    let Some(st) = app.github.as_mut() else { return };
+    if held {
+        st.held = Some(path.to_string());
+        return;
+    }
+    st.held = None;
+    let place = st.settings.clone();
+    st.error = st.fetch(place, path, ctx).err();
+}
+
+/// Whether the file in front is a copy that may be uploaded: writable (on a wide window), of a
+/// kind Monun writes.
+pub fn can_upload(app: &SheetApp) -> bool {
+    let Some(st) = app.github.as_ref() else { return false };
+    app.session.active().is_some_and(|d| {
+        !d.read_only && !(d.is_pdf() || d.is_image() || d.is_web() || d.is_slides()) && d.path.as_ref().is_some_and(|p| st.origins.contains_key(p))
+    })
+}
+
+/// Upload to GitHub, for the copy in front: its dialog asks for the commit's message.
+pub fn ask_upload(app: &mut SheetApp) {
+    if !can_upload(app) {
+        return;
+    }
+    let lang = app.ui.language;
+    let Some(copy) = app.session.active().and_then(|d| d.path.clone()) else { return };
+    let Some(st) = app.github.as_mut() else { return };
+    let Some(origin) = st.origins.get(&copy).cloned() else { return };
+    let message = lang.tr("Update {name}").replace("{name}", origin.name());
+    st.upload = Some(Upload { copy, origin, message, step: Step::Asking });
+}
+
+/// Upload, pressed: the copy saved if it has changes not saved, then sent on a thread as one
+/// commit over the blob it came from.
+fn send(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(up) = app.github.as_ref().and_then(|st| st.upload.as_ref()) else { return };
+    let (copy, origin, message) = (up.copy.clone(), up.origin.clone(), up.message.trim().to_string());
+    let step = sending(app, &copy, &origin, message, ctx);
+    if let Some(up) = app.github.as_mut().and_then(|st| st.upload.as_mut()) {
+        up.step = step;
+    }
+}
+
+/// Where an upload of the copy at `copy` goes once started ([`send`]).
+fn sending(app: &mut SheetApp, copy: &str, origin: &Origin, message: String, ctx: &egui::Context) -> Step {
+    // The file is what goes: what isn't saved is saved first.
+    if app.session.active().is_some_and(|d| d.path.as_deref() == Some(copy) && d.is_dirty())
+        && let Err(e) = app.run("file.save", json!({}))
+    {
+        return Step::Failed(Fail::new("The copy couldn't be saved ({detail}).", crate::clean_error(&e)));
+    }
+    let bytes = match std::fs::read(copy) {
+        Ok(b) => b,
+        Err(e) => return Step::Failed(Fail::new("The copy couldn't be read ({detail}).", e.to_string())),
+    };
+    let sha = blob_sha(&bytes);
+    if sha == origin.sha {
+        return Step::Same;
+    }
+    let Some(st) = app.github.as_ref() else { return Step::Asking };
+    let (url, token) = (contents_url(&st.api, &origin.place(), &origin.path), st.settings.token.clone());
+    let body = json!({
+        "message": message,
+        "content": monun_engine::io::base64_encode(&bytes),
+        "branch": origin.branch,
+        "sha": origin.sha,
+    });
+    let slot: Slot<String> = Arc::default();
+    // GitHub names the blob as Git does: the name made here, should its answer not say.
+    match spawn(slot.clone(), ctx.clone(), move || put(&url, &token, &body).map(|answer| uploaded(&answer).unwrap_or(sha))) {
+        Ok(()) => Step::Sending(slot),
+        Err(e) => Step::Failed(e),
+    }
+}
+
+/// What a button of Upload's dialog asked for.
+enum Pressed {
+    Send,
+    Close,
+    Again,
+}
+
+/// Upload to GitHub's dialog, while it is asked for: the commit's message, then how it went.
+pub fn dialog(app: &mut SheetApp, ctx: &egui::Context) {
+    let lang = app.ui.language;
+    let unsaved = app.session.active().is_some_and(|d| d.is_dirty());
+    let Some(st) = app.github.as_mut() else { return };
+    let Some(up) = st.upload.as_mut() else { return };
+    let t = Tokens::get(ctx);
+    let mut pressed = None;
+    let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 400.0);
+    egui::Modal::new(egui::Id::unique("monun.github.upload")).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.label(RichText::new(lang.tr("Upload to GitHub")).font(theme::ui_bold(16.0)).color(t.text));
+        let place = format!("{}/{} · {}", up.origin.owner, up.origin.repo, up.origin.branch);
+        ui.label(RichText::new(place).font(theme::ui_font(12.5)).color(t.text_dim));
+        ui.label(RichText::new(&up.origin.path).font(theme::ui_font(13.0)).color(t.text));
+        ui.add_space(8.0);
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let name = up.origin.name().to_string();
+        let text = |ui: &mut Ui, s: &str, color: egui::Color32| {
+            ui.add(egui::Label::new(RichText::new(s).font(theme::ui_font(13.0)).color(color)).wrap());
+        };
+        match &up.step {
+            Step::Asking => {
+                ui.label(RichText::new(lang.tr("Commit message")).font(theme::ui_font(13.0)).color(t.text_dim));
+                let edit = egui::TextEdit::multiline(&mut up.message).desired_rows(2).desired_width(f32::INFINITY).font(theme::ui_font(14.0));
+                ui.add(edit).accessible_name(lang.tr("Commit message"));
+                if unsaved {
+                    text(ui, lang.tr("Changes not saved yet are saved first."), t.text_dim);
+                }
+                ui.add_space(8.0);
+                let ready = !up.message.trim().is_empty();
+                match dialog_buttons(ui, &[DialogButton::confirm("Upload").enabled(ready), DialogButton::neutral("Cancel")]) {
+                    Some(0) => pressed = Some(Pressed::Send),
+                    Some(_) => pressed = Some(Pressed::Close),
+                    None if escape => pressed = Some(Pressed::Close),
+                    None => {}
+                }
+            }
+            Step::Sending(_) => busy(ui, lang.tr("Uploading…"), &t),
+            Step::Fetching => busy(ui, &lang.tr("Downloading {name} again…").replace("{name}", &name), &t),
+            Step::Same | Step::Failed(_) => {
+                match &up.step {
+                    Step::Failed(e) => text(ui, &e.text(lang), t.danger),
+                    _ => text(ui, lang.tr("Nothing to upload: this copy is as GitHub has it."), t.text),
+                }
+                ui.add_space(8.0);
+                if dialog_buttons(ui, &[DialogButton::confirm("OK")]).is_some() || escape {
+                    pressed = Some(Pressed::Close);
+                }
+            }
+            Step::Conflict => {
+                let said = lang
+                    .tr("{name} changed on GitHub after this copy was downloaded, so nothing was uploaded: the change made there isn't overwritten.");
+                text(ui, &said.replace("{name}", &name), t.danger);
+                ui.add_space(4.0);
+                text(ui, lang.tr("Download it again for GitHub's version (the changes made here are lost), or keep this copy as it is."), t.text_dim);
+                ui.add_space(8.0);
+                match dialog_buttons(ui, &[DialogButton::discard("Download again"), DialogButton::neutral("Keep this copy")]) {
+                    Some(0) => pressed = Some(Pressed::Again),
+                    Some(_) => pressed = Some(Pressed::Close),
+                    None if escape => pressed = Some(Pressed::Close),
+                    None => {}
+                }
+            }
+        }
+    });
+    match pressed {
+        Some(Pressed::Send) => send(app, ctx),
+        Some(Pressed::Close) => st.upload = None,
+        Some(Pressed::Again) => {
+            let Some(up) = st.upload.as_ref() else { return };
+            let (place, path) = (up.origin.place(), up.origin.path.clone());
+            let step = match st.fetch(place, &path, ctx) {
+                Ok(()) => Step::Fetching,
+                Err(e) => Step::Failed(e),
+            };
+            if let Some(up) = st.upload.as_mut() {
+                up.step = step;
+            }
+        }
+        None => {}
     }
 }
 
@@ -579,6 +1022,10 @@ fn size_text(bytes: u64) -> String {
 /// What a tap on the page asked for, done once it is drawn.
 enum Act {
     Open(String),
+    /// The file held ([`State::held`]): its copy opened as it is, or the file downloaded again
+    /// over it.
+    OpenHere(String),
+    Replace(String),
     Folder(String),
     List,
 }
@@ -587,7 +1034,6 @@ enum Act {
 /// else the folder's files, a file opened by a tap.
 pub fn page(app: &mut SheetApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    poll(app, &ctx);
     let lang = app.ui.language;
     let t = Tokens::get(&ctx);
     let files_open = app.session.active().is_some();
@@ -616,7 +1062,17 @@ pub fn page(app: &mut SheetApp, ui: &mut Ui) {
         ui.add_space(24.0);
     });
     match act {
-        Some(Act::Open(path)) => st.fetch(&path, &ctx),
+        Some(Act::Open(path)) => tap(app, &path, &ctx),
+        Some(Act::OpenHere(path)) => {
+            if let Some(copy) = copy_path(&st.cache, &st.settings, &path) {
+                open_here(app, &copy.to_string_lossy());
+            }
+        }
+        Some(Act::Replace(path)) => {
+            st.held = None;
+            let place = st.settings.clone();
+            st.error = st.fetch(place, &path, &ctx).err();
+        }
         Some(Act::Folder(folder)) => {
             st.folder = folder;
             st.find.clear();
@@ -663,7 +1119,7 @@ fn form(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens)
     field(ui, lang.tr("Branch"), &mut st.draft.branch, "main", false);
     field(ui, lang.tr("Token"), &mut st.draft.token, "github_pat_…", true);
     let note = lang.tr(
-        "A fine-grained token that may only read this repository's contents (Contents: Read-only). It is kept on this device; nothing is ever written to the repository.",
+        "A fine-grained token for this repository alone, kept on this device: Contents: Read-only to read its files, or Read and write to upload changes too (on a wide screen such as Samsung DeX).",
     );
     ui.label(RichText::new(note).font(theme::ui_font(12.5)).color(t.text_dim));
     ui.add_space(12.0);
@@ -682,6 +1138,7 @@ fn form(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens)
                 st.tree = None;
                 st.folder.clear();
                 st.find.clear();
+                st.held = None;
             }
             *act = Some(Act::List);
         }
@@ -699,7 +1156,7 @@ fn files(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens
         egui::TextEdit::singleline(&mut st.find).hint_text(lang.tr("Find a file by name")).desired_width(f32::INFINITY).font(theme::ui_font(15.0));
     ui.add(find).accessible_name(lang.tr("Find a file by name"));
     ui.add_space(8.0);
-    if let Some(Job::File(path, _)) = &st.job {
+    if let Some(Job::File(_, path, _)) = &st.job {
         let name = path.rsplit('/').next().unwrap_or(path);
         busy(ui, &lang.tr("Opening {name}…").replace("{name}", name), t);
     } else if matches!(st.job, Some(Job::Tree(_))) {
@@ -710,6 +1167,9 @@ fn files(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens
     if let Some(e) = &st.error {
         ui.label(RichText::new(e.text(lang)).font(theme::ui_font(13.0)).color(t.danger));
         ui.add_space(6.0);
+    }
+    if let Some(path) = &st.held {
+        held(ui, path, (lang, t), act);
     }
     let Some(tree) = &st.tree else { return };
     let finding = !st.find.trim().is_empty();
@@ -739,6 +1199,31 @@ fn files(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens
         let cut = lang.tr("GitHub listed only part of this repository: it holds too many files.");
         ui.label(RichText::new(cut).font(theme::ui_font(12.5)).color(t.warning));
     }
+}
+
+/// The file `path` tapped while its copy holds changes not uploaded: open the copy as it is, or
+/// download the file again over it.
+fn held(ui: &mut Ui, path: &str, (lang, t): (crate::i18n::Language, &Tokens), act: &mut Option<Act>) {
+    let frame = egui::Frame::new().fill(t.notice_warn_bg).stroke(Stroke::new(1.0, t.notice_warn_border)).corner_radius(6.0).inner_margin(10.0);
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let name = path.rsplit('/').next().unwrap_or(path);
+        ui.label(RichText::new(name).font(theme::ui_bold(14.0)).color(t.text));
+        let said = lang.tr("This device's copy has changes not uploaded to GitHub.");
+        ui.add(egui::Label::new(RichText::new(said).font(theme::ui_font(13.0)).color(t.text)).wrap());
+        let lost = lang.tr("Downloading it again replaces those changes.");
+        ui.add(egui::Label::new(RichText::new(lost).font(theme::ui_font(12.5)).color(t.text_dim)).wrap());
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(lang.tr("Open this device's copy")).clicked() {
+                *act = Some(Act::OpenHere(path.to_string()));
+            }
+            if ui.button(lang.tr("Download from GitHub")).clicked() {
+                *act = Some(Act::Replace(path.to_string()));
+            }
+        });
+    });
+    ui.add_space(8.0);
 }
 
 /// A spinner and what it waits for.
@@ -821,6 +1306,7 @@ mod tests {
             file_url("https://api.github.com", &s, "회의/1월 메모.md"),
             "https://api.github.com/repos/someone/notes/contents/%ED%9A%8C%EC%9D%98/1%EC%9B%94%20%EB%A9%94%EB%AA%A8.md?ref=main"
         );
+        assert_eq!(contents_url("https://api.github.com", &s, "docs/a b.md"), "https://api.github.com/repos/someone/notes/contents/docs/a%20b.md");
     }
 
     #[test]
@@ -877,6 +1363,43 @@ mod tests {
             e("docs/.monun/Deep.json", false),
         ];
         assert_eq!(project_files(&tree), [".monun/Plans.json"]);
+    }
+
+    #[test]
+    fn a_file_is_named_as_git_names_its_blob() {
+        // What `git hash-object` says of each.
+        assert_eq!(blob_sha(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        assert_eq!(blob_sha(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
+    }
+
+    #[test]
+    fn githubs_answers_to_an_upload_are_told_apart() {
+        let body = |message: &str| serde_json::to_vec(&json!({"message": message})).unwrap_or_default();
+        assert_eq!(judge(201, b"{}".to_vec(), true), Ok(b"{}".to_vec()));
+        let stale = judge(409, body("docs/plan.md does not match 593e1d70e9661dda5e6d66d13a3ab6f876a522c7"), true);
+        assert_eq!(stale.map_err(|e| e.sentence), Err(CONFLICT));
+        assert_eq!(judge(422, body("Invalid request.\n\n\"sha\" wasn't supplied."), true).map_err(|e| e.sentence), Err(CONFLICT));
+        // A branch whose rules want a pull request says so: it is no change made on GitHub.
+        let ruled = judge(409, body("Repository rule violations found"), true).map_err(|e| e.text(crate::i18n::Language::En));
+        assert_eq!(ruled, Err("GitHub answered 409 Repository rule violations found.".into()));
+        let read_only = judge(403, body("Resource not accessible by personal access token"), true).map_err(|e| e.sentence);
+        assert!(read_only.is_err_and(|s| s.contains("Read and write")));
+        // Reading, a 409 is only an answer.
+        assert!(judge(409, body(""), false).is_err_and(|e| e.sentence == "GitHub answered {detail}."));
+        assert_eq!(uploaded(br#"{"content":{"sha":"abc"},"commit":{"sha":"def"}}"#), Some("abc".into()));
+        assert_eq!(uploaded(b"{}"), None);
+    }
+
+    #[test]
+    fn where_copies_came_from_is_kept_beside_them() {
+        let cache = std::env::temp_dir().join(format!("monun-github-origins-{}", std::process::id()));
+        let mut st = State::new(settings(), cache.clone());
+        let copy = cache.join("someone").join("notes").join("main").join("a.md").to_string_lossy().into_owned();
+        st.origins.insert(copy.clone(), Origin::new(&settings(), "a.md", blob_sha(b"x")));
+        st.keep_origins();
+        let again = State::new(settings(), cache.clone());
+        assert_eq!(again.origin(&copy).map(|o| (o.path.as_str(), o.branch.as_str())), Some(("a.md", "main")));
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]

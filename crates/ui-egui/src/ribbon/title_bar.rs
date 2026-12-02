@@ -123,6 +123,10 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     {
         gh.browsing = true;
     }
+    // A copy of the repository's file changed on a wide window: sent back as a commit.
+    if crate::github::can_upload(app) && icon_button(ui, Icon::Share, t.text_dim, "Upload to GitHub", vec2(26.0, ch)).clicked() {
+        crate::github::ask_upload(app);
+    }
     if !narrow {
         autosave_switch(app, ui, t);
         ui.add_space(6.0);

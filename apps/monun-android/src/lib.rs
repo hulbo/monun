@@ -69,11 +69,15 @@ fn services() -> Services {
 
 /// Lays the window out for its width, as it starts and as it turns wide or narrow: a phone's
 /// screen has the ribbon folded to its tabs, the group panel tucked into the edge and no formula
-/// bar; a wide one (Samsung DeX, a tablet, an unfolded phone) is laid out as on a PC.
+/// bar; a wide one (Samsung DeX, a tablet, an unfolded phone) is laid out as on a PC. There the
+/// repository's files may be changed and uploaded; on a phone's screen they are read.
 fn lay_out(app: &mut SheetApp, wide: bool) {
     app.ui.ribbon_collapsed = !wide;
     app.ui.group_tucked = !wide;
     app.session.prefs.formula_bar = wide;
+    if let Some(gh) = app.github.as_mut() {
+        gh.editable = wide;
+    }
 }
 
 /// The repository and token kept in `data`, if any.

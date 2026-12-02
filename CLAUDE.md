@@ -16,7 +16,7 @@ of the user's clients or work, nor paths, people or systems from the user's docu
 ## Layout
 Cargo workspace, layered (`cargo xtask layers`): `core`/`numfmt` → `formula`/`functions` →
 `model`/`calc`/`xlsx` → `chart` → `engine` → `ui-egui`/`mcp` → `apps/monun` (desktop),
-`apps/monun-cli`, `apps/monun-web`, `apps/monun-android` (a read-only viewer in the making, built
+`apps/monun-cli`, `apps/monun-web`, `apps/monun-android` (a GitHub repository's viewer in the making, built
 and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROID.md`, the design
 `docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on egui.
 - Worksheet functions: `crates/functions/src/*.rs` (`f!(...)` rows plus tests).
@@ -90,8 +90,12 @@ and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROI
   font store builds).
 - GitHub viewer (the Android app's start page): `crates/ui-egui/src/github.rs` (feature `github`,
   `SheetApp::github`, `None` on the desktop). It lists a repository with `git/trees`, fetches a file
-  tapped with `contents` (raw) on a thread, copies it to the app's storage and opens the copy
-  read-only (`DocState::read_only`: never dirty; `writable` refuses saves, exports and prints).
+  tapped with `contents` (raw) on a thread, copies it to the app's storage and opens the copy,
+  where it came from and the blob downloaded kept in `copies.json` (`github::Origin`). On a narrow
+  window the copy is read-only (`DocState::read_only`: never dirty; `writable` refuses saves,
+  exports and prints); on a wide one (`State::editable`, set by the shell) it is saved, and Upload
+  to GitHub (`github::ask_upload`) PUTs it to `contents` over the blob downloaded, one commit per
+  file. A 409/422 (changed on GitHub) is never overwritten: download again or keep the copy.
   Certificates: Mozilla's built in on Android (`RootCerts::WebPki`), the platform verifier elsewhere.
   A repository's `.monun` projects come with the listing into the copies' top (`github::copy_root`),
   which becomes the working root; while one is in use (`github::repo_project`) it is only read: the

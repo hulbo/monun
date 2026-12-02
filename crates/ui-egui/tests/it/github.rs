@@ -1,14 +1,17 @@
 //! A GitHub repository's files read in the start page's place (the Android app's): listed by
-//! folder, a file tapped copied to the device and opened read-only.
+//! folder, a file tapped copied to the device and opened, read-only on a phone's narrow screen; on
+//! a wide window changed, saved and uploaded back as one commit, never over a change made on
+//! GitHub since it was downloaded.
 
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use monun_engine::Session;
 use monun_ui_egui::SheetApp;
-use monun_ui_egui::github::{Settings, State};
-use serde_json::json;
+use monun_ui_egui::github::{Settings, State, blob_sha};
+use serde_json::{Value, json};
 
 type H = egui_kittest::Harness<'static, SheetApp>;
 
@@ -16,53 +19,132 @@ type H = egui_kittest::Harness<'static, SheetApp>;
 const TREE: &str = r#"{"sha":"x","truncated":false,"tree":[
     {"path":"docs","type":"tree"},
     {"path":"docs/plan.md","type":"blob","size":18},
+    {"path":"letter.docx","type":"blob","size":9000},
     {"path":"readme.txt","type":"blob","size":5}]}"#;
 
-/// A server on this PC answering GitHub's API for one repository (its list and `docs/plan.md`;
-/// anything else is not found); each request comes back whole.
-fn github() -> (u16, std::sync::mpsc::Receiver<String>) {
-    serve(vec![
-        ("/repos/someone/notes/git/trees/main?recursive=1", TREE.as_bytes().to_vec()),
-        ("/repos/someone/notes/contents/docs/plan.md?ref=main", b"# Plan\n\nStep one.\n".to_vec()),
-    ])
+/// `docs/plan.md` as it was first pushed.
+const PLAN: &str = "# Plan\n\nStep one.\n";
+
+/// A request the server got: its first line, its head and its body.
+#[derive(Clone, Debug)]
+struct Got {
+    line: String,
+    head: String,
+    body: Vec<u8>,
 }
 
-/// A server on this PC answering GitHub's API with `routes` (a request line holding the first, the
-/// second; anything else is not found), for a few requests; each request comes back whole.
-fn serve(routes: Vec<(&'static str, Vec<u8>)>) -> (u16, std::sync::mpsc::Receiver<String>) {
+impl Got {
+    fn is(&self, method: &str, path: &str) -> bool {
+        self.line.starts_with(&format!("{method} {path}"))
+    }
+
+    /// An upload's body.
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+/// A server on this PC answering GitHub's API as `answer` says; each request comes back whole.
+fn serve(answer: impl Fn(&Got) -> (&'static str, Vec<u8>) + Send + 'static) -> (u16, std::sync::mpsc::Receiver<Got>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..24 {
             let Ok((mut s, _)) = listener.accept() else { return };
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
             let mut got = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut chunk = [0u8; 65536];
+            let end = loop {
+                if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break got.len();
+                }
+                got.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&got[..end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()))
+                .unwrap_or(0usize);
+            while got.len() < end + length {
                 let n = s.read(&mut chunk).unwrap_or(0);
                 if n == 0 {
                     break;
                 }
                 got.extend_from_slice(&chunk[..n]);
             }
-            let request = String::from_utf8_lossy(&got).into_owned();
-            let line = request.lines().next().unwrap_or_default().to_string();
-            let (status, body): (&str, &[u8]) = match routes.iter().find(|(at, _)| line.contains(at)) {
-                Some((_, body)) => ("200 OK", body),
-                None => ("404 Not Found", br#"{"message":"Not Found"}"#),
-            };
+            let request = Got { line: head.lines().next().unwrap_or_default().to_string(), body: got[end..].to_vec(), head };
+            let (status, body) = answer(&request);
             let _ = tx.send(request);
             let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            let _ = s.write_all(body);
+            let _ = s.write_all(&body);
         }
     });
     (port, rx)
 }
 
+/// GitHub's answer to an upload of `got`: the blob it now has.
+fn written(got: &Got) -> Vec<u8> {
+    let content = got.json()["content"].as_str().and_then(monun_engine::io::base64_decode).unwrap_or_default();
+    json!({"content": {"sha": blob_sha(&content)}, "commit": {"sha": "c0ffee"}}).to_string().into_bytes()
+}
+
+/// What `got` uploads, decoded.
+fn uploaded(got: &Got) -> Vec<u8> {
+    got.json()["content"].as_str().and_then(monun_engine::io::base64_decode).unwrap()
+}
+
+/// A repository of one owner's notes: its list, `docs/plan.md` (`plan` as GitHub has it), and an
+/// upload of it answered by `put`.
+fn notes(plan: Arc<Mutex<Vec<u8>>>, put: impl Fn(&Got) -> (&'static str, Vec<u8>) + Send + 'static) -> (u16, std::sync::mpsc::Receiver<Got>) {
+    serve(move |got| {
+        if got.is("GET", "/repos/someone/notes/git/trees/main?recursive=1") {
+            ("200 OK", TREE.as_bytes().to_vec())
+        } else if got.is("GET", "/repos/someone/notes/contents/docs/plan.md?ref=main") {
+            ("200 OK", plan.lock().unwrap().clone())
+        } else if got.is("PUT", "/repos/someone/notes/contents/docs/plan.md ") {
+            put(got)
+        } else {
+            ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec())
+        }
+    })
+}
+
+/// The app reading `someone/notes` from the server at `port`, its copies in `cache`, `wide` (as
+/// Samsung DeX's window) or a phone's.
+fn harness(port: u16, cache: &std::path::Path, wide: bool) -> H {
+    let mut app = crate::common::app(Session::new());
+    app.use_file_tabs();
+    // A server of the settings' own (as a GitHub Enterprise Server's would be).
+    let api = format!("http://127.0.0.1:{port}");
+    let settings = Settings { owner: "someone".into(), repo: "notes".into(), token: "secret-token".into(), api, ..Settings::default() };
+    let mut st = State::new(settings, cache.to_path_buf());
+    st.editable = wide;
+    app.github = Some(st);
+    let size = if wide { egui::vec2(1200.0, 800.0) } else { egui::vec2(420.0, 800.0) };
+    crate::common::builder().with_size(size).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    )
+}
+
+fn cache(test: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("monun-github-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 /// Steps the app until `done` holds (the server answers on a thread).
 fn until(h: &mut H, what: &str, done: impl Fn(&H) -> bool) {
-    for _ in 0..250 {
+    for _ in 0..300 {
         h.run_steps(1);
         if done(h) {
             return;
@@ -72,31 +154,55 @@ fn until(h: &mut H, what: &str, done: impl Fn(&H) -> bool) {
     panic!("never: {what}");
 }
 
+/// Opens `docs/plan.md` from the list.
+fn open_plan(h: &mut H) {
+    until(h, "the list", |h| h.query_by_label("docs").is_some());
+    h.get_by_label("docs").click();
+    h.run_steps(3);
+    h.get_by_label("plan.md").click();
+    until(h, "the file open", |h| h.state().session.active().is_some_and(|d| d.display_title() == "plan.md"));
+    h.run_steps(2);
+}
+
+/// The copy of `docs/plan.md` on the device.
+fn plan_copy(cache: &std::path::Path) -> std::path::PathBuf {
+    cache.join("someone").join("notes").join("main").join("docs").join("plan.md")
+}
+
+/// The text of the document in front.
+fn text(h: &H) -> String {
+    let d = h.state().session.active().unwrap();
+    d.wb.sheet(d.wb.active_sheet()).and_then(|sh| sh.document.as_ref()).map(|doc| doc.text.clone()).unwrap_or_default()
+}
+
+/// Upload to GitHub, from the title bar, with the message it suggests.
+fn upload(h: &mut H) {
+    h.get_by_label("Upload to GitHub").click();
+    h.run_steps(2);
+    h.get_by_label("Upload").click();
+    h.run_steps(3);
+}
+
+/// The requests the server got since last asked.
+fn requests(got: &std::sync::mpsc::Receiver<Got>) -> Vec<Got> {
+    std::thread::sleep(Duration::from_millis(50));
+    got.try_iter().collect()
+}
+
 #[test]
-fn a_repositorys_files_are_listed_and_one_opens_read_only() {
-    let (port, got) = github();
-    let cache = std::env::temp_dir().join(format!("monun-github-{}", std::process::id()));
-    let mut app = crate::common::app(Session::new());
-    app.use_file_tabs();
-    // A server of the settings' own (as a GitHub Enterprise Server's would be).
-    let api = format!("http://127.0.0.1:{port}");
-    let settings = Settings { owner: "someone".into(), repo: "notes".into(), token: "secret-token".into(), api, ..Settings::default() };
-    let st = State::new(settings, cache.clone());
-    app.github = Some(st);
-    let mut h = crate::common::builder().with_size(egui::vec2(420.0, 800.0)).build_ui_state(
-        |ui, app: &mut SheetApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+fn a_repositorys_files_are_listed_and_one_opens_read_only_on_a_phone() {
+    let cache = cache("phone");
+    let (port, got) = notes(Arc::new(Mutex::new(PLAN.as_bytes().to_vec())), |_| ("500 Internal Server Error", vec![]));
+    let mut h = harness(port, &cache, false);
     // The start page lists the repository: folders first.
     until(&mut h, "the list", |h| h.query_by_label("docs").is_some());
     assert!(h.query_by_label("New Excel Workbook").is_none(), "the repository's files in the start page's place");
     assert!(h.query_by_label("readme.txt").is_some());
     let listing = got.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(listing.contains("authorization: Bearer secret-token") || listing.contains("Authorization: Bearer secret-token"), "{listing}");
+    assert!(
+        listing.head.contains("authorization: Bearer secret-token") || listing.head.contains("Authorization: Bearer secret-token"),
+        "{listing:?}"
+    );
     // Into the folder, and the file tapped opens: a copy on the device, read-only.
     h.get_by_label("docs").click();
     h.run_steps(3);
@@ -106,12 +212,13 @@ fn a_repositorys_files_are_listed_and_one_opens_read_only() {
     h.run_steps(2);
     let d = h.state().session.active().unwrap();
     assert!(d.read_only && !d.is_dirty());
-    let copy = cache.join("someone").join("notes").join("main").join("docs").join("plan.md");
+    let copy = plan_copy(&cache);
     assert_eq!(d.path.as_deref(), Some(copy.to_string_lossy().as_ref()));
-    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "# Plan\n\nStep one.\n");
-    // Never saved: it is a copy to read.
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), PLAN);
+    // Never saved nor uploaded on a phone's screen: it is a copy to read.
     let saved = h.state_mut().run("file.save", json!({}));
     assert!(saved.is_err_and(|e| e.contains("copy opened to read")));
+    assert!(h.query_by_label("Upload to GitHub").is_none());
     // The title bar's way back to the repository's files, and from there back to the file.
     h.get_by_label("Repository files").click();
     h.run_steps(3);
@@ -120,6 +227,173 @@ fn a_repositorys_files_are_listed_and_one_opens_read_only() {
     h.run_steps(3);
     assert!(h.query_by_label("Repository files").is_some(), "the file again");
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn a_copy_changed_on_a_wide_window_is_uploaded_as_one_commit() {
+    let cache = cache("upload");
+    let (port, got) = notes(Arc::new(Mutex::new(PLAN.as_bytes().to_vec())), |got| ("200 OK", written(got)));
+    let mut h = harness(port, &cache, true);
+    open_plan(&mut h);
+    assert!(!h.state().session.active().unwrap().read_only, "a wide window's copy may be changed");
+    h.state_mut().run("doc.setText", json!({"text": "# Plan\n\nStep two.\n"})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().session.active().unwrap().is_dirty());
+    // The dialog suggests a message and saves what isn't saved before it sends.
+    h.get_by_label("Upload to GitHub").click();
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("saved first").is_some());
+    h.get_by_label("Upload").click();
+    until(&mut h, "the upload", |h| !h.state().github.as_ref().unwrap().uploading());
+    let copy = plan_copy(&cache);
+    let saved = std::fs::read(&copy).unwrap();
+    assert!(String::from_utf8_lossy(&saved).contains("Step two."));
+    assert!(!h.state().session.active().unwrap().is_dirty(), "saved");
+    let sent: Vec<Got> = requests(&got).into_iter().filter(|g| g.line.starts_with("PUT")).collect();
+    assert_eq!(sent.len(), 1, "one commit");
+    let put = &sent[0];
+    assert!(put.head.to_lowercase().contains("authorization: bearer secret-token"), "{}", put.head);
+    let body = put.json();
+    assert_eq!(body["message"], "Update plan.md");
+    assert_eq!(body["branch"], "main");
+    // Over the blob that was downloaded (`git hash-object` of the first text).
+    assert_eq!(body["sha"], "593e1d70e9661dda5e6d66d13a3ab6f876a522c7");
+    assert_eq!(uploaded(put), saved);
+    // The copy's origin moves on to what GitHub now has, and is kept for the next start.
+    let path = copy.to_string_lossy().into_owned();
+    assert_eq!(h.state().github.as_ref().unwrap().origin(&path).unwrap().sha, blob_sha(&saved));
+    let again = State::new(Settings::default(), cache.clone());
+    assert_eq!(again.origin(&path).unwrap().sha, blob_sha(&saved));
+    // Nothing changed since: nothing is sent.
+    upload(&mut h);
+    until(&mut h, "nothing to upload", |h| h.query_by_label_contains("Nothing to upload").is_some());
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    assert!(requests(&got).iter().all(|g| !g.line.starts_with("PUT")));
+    // On a narrow window the copy is read-only again; wide, it may be changed again.
+    h.state_mut().github.as_mut().unwrap().editable = false;
+    h.run_steps(2);
+    assert!(h.state().session.active().unwrap().read_only);
+    h.state_mut().github.as_mut().unwrap().editable = true;
+    h.run_steps(2);
+    assert!(!h.state().session.active().unwrap().read_only);
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn an_upload_over_a_change_made_on_github_is_refused_and_the_file_may_be_downloaded_again() {
+    let cache = cache("conflict");
+    let plan = Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
+    let theirs = "# Plan\n\nStep one, as changed on GitHub.\n";
+    let on_github = plan.clone();
+    // Someone changes the file on GitHub once it is downloaded: every upload over the first blob is refused.
+    let (port, got) = notes(plan.clone(), move |_| {
+        *on_github.lock().unwrap() = theirs.as_bytes().to_vec();
+        ("409 Conflict", br#"{"message":"docs/plan.md does not match 593e1d70e9661dda5e6d66d13a3ab6f876a522c7"}"#.to_vec())
+    });
+    let mut h = harness(port, &cache, true);
+    open_plan(&mut h);
+    h.state_mut().run("doc.setText", json!({"text": "# Plan\n\nStep two, as changed here.\n"})).unwrap();
+    h.run_steps(2);
+    upload(&mut h);
+    until(&mut h, "the refusal", |h| h.query_by_label_contains("changed on GitHub after").is_some());
+    // The dialog, grown, is centred again a frame later: clicked where it settles.
+    h.run_steps(3);
+    // Kept: the copy stays as it is.
+    h.get_by_label("Keep this copy").click();
+    until(&mut h, "the dialog closed", |h| !h.state().github.as_ref().unwrap().uploading());
+    assert!(text(&h).contains("as changed here"));
+    let copy = plan_copy(&cache);
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("as changed here"));
+    let _ = requests(&got);
+    // Tapped again in the list, it isn't downloaded over the changes: asked first.
+    h.get_by_label("Repository files").click();
+    h.run_steps(3);
+    h.get_by_label("plan.md").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("changes not uploaded").is_some());
+    assert!(requests(&got).is_empty(), "nothing downloaded");
+    h.get_by_label("Open this device's copy").click();
+    h.run_steps(3);
+    assert!(!h.state().github.as_ref().unwrap().browsing);
+    assert!(text(&h).contains("as changed here"));
+    // Refused again, then downloaded again: GitHub's version replaces the copy.
+    upload(&mut h);
+    until(&mut h, "the refusal", |h| h.query_by_label_contains("changed on GitHub after").is_some());
+    // The dialog, grown, is centred again a frame later: clicked where it settles.
+    h.run_steps(3);
+    h.get_by_label("Download again").click();
+    until(&mut h, "GitHub's version", |h| text(h).contains("as changed on GitHub"));
+    h.run_steps(2);
+    assert!(!h.state().github.as_ref().unwrap().uploading());
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), theirs);
+    let d = h.state().session.active().unwrap();
+    assert!(!d.read_only && !d.is_dirty());
+    assert_eq!(h.state().github.as_ref().unwrap().origin(&copy.to_string_lossy()).unwrap().sha, blob_sha(theirs.as_bytes()));
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// A .docx of one paragraph, made with WordCraft.
+fn letter() -> Vec<u8> {
+    let doc = wordcraft_engine::blank_document(&wordcraft_engine::Region::default());
+    let mut s = wordcraft_engine::Session::new(doc);
+    s.run("text.insert", &json!({"text": "Dear reader,", "raw": true})).unwrap();
+    wordcraft_engine::io::save_bytes("letter.docx", &s.doc).unwrap()
+}
+
+#[test]
+fn a_word_document_changed_on_a_wide_window_is_uploaded() {
+    let cache = cache("word");
+    let docx = letter();
+    let original = docx.clone();
+    let (port, got) = serve(move |got| {
+        if got.is("GET", "/repos/someone/notes/git/trees/main?recursive=1") {
+            ("200 OK", TREE.as_bytes().to_vec())
+        } else if got.is("GET", "/repos/someone/notes/contents/letter.docx?ref=main") {
+            ("200 OK", docx.clone())
+        } else if got.is("PUT", "/repos/someone/notes/contents/letter.docx ") {
+            ("200 OK", written(got))
+        } else {
+            ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec())
+        }
+    });
+    let mut h = harness(port, &cache, true);
+    until(&mut h, "the list", |h| h.query_by_label("letter.docx").is_some());
+    h.get_by_label("letter.docx").click();
+    let inspect = |h: &H| monun_ui_egui::word_view::inspect(h.state());
+    until(&mut h, "the pages", |h| inspect(h)["status"] == "ready" && !inspect(h)["onScreen"].as_array().is_none_or(Vec::is_empty));
+    // Typed into in Edit mode, at the first page's end.
+    h.get_by_label("Edit").click();
+    h.run_steps(2);
+    let v = inspect(&h);
+    let (scale, slot) = (v["scale"].as_f64().unwrap() as f32, &v["onScreen"][0]);
+    let at = egui::pos2(slot[1].as_f64().unwrap() as f32 + 300.0 * scale, slot[2].as_f64().unwrap() as f32 + 90.0 * scale);
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Text(" Typed on a tablet.".into()));
+    h.run_steps(2);
+    assert!(h.state().session.active().unwrap().is_dirty());
+    upload(&mut h);
+    until(&mut h, "the upload", |h| !h.state().github.as_ref().unwrap().uploading());
+    let put = requests(&got).into_iter().find(|g| g.line.starts_with("PUT")).expect("an upload");
+    assert_eq!(put.json()["sha"], blob_sha(&original), "over the blob downloaded");
+    assert_eq!(uploaded(&put), letter_on(&cache), "the copy as saved");
+    let sent = wordcraft_engine::io::open_bytes("letter.docx", &uploaded(&put)).unwrap();
+    assert!(sent.plain_text(wordcraft_engine::doc::StoryRef::Body).contains("Typed on a tablet."));
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// The copy of `letter.docx` on the device.
+fn letter_on(cache: &std::path::Path) -> Vec<u8> {
+    std::fs::read(cache.join("someone").join("notes").join("main").join("letter.docx")).unwrap_or_default()
 }
 
 #[test]
@@ -132,25 +406,21 @@ fn a_repositorys_project_shows_its_groups_and_a_file_it_lacks_cant_be_picked() {
         {"path":".monun/Team.json","type":"blob","size":100},
         {"path":"docs","type":"tree"},
         {"path":"docs/plan.md","type":"blob","size":18}]}"#;
-    let (port, got) = serve(vec![
-        ("/repos/someone/notes/git/trees/main?recursive=1", tree.as_bytes().to_vec()),
-        ("/repos/someone/notes/contents/.monun/Team.json?ref=main", project.to_vec()),
-        ("/repos/someone/notes/contents/docs/plan.md?ref=main", b"# Plan\n\nStep one.\n".to_vec()),
-    ]);
-    let cache = std::env::temp_dir().join(format!("monun-github-project-{}", std::process::id()));
-    let mut app = crate::common::app(Session::new());
-    app.use_file_tabs();
-    let api = format!("http://127.0.0.1:{port}");
-    let settings = Settings { owner: "someone".into(), repo: "notes".into(), token: "t".into(), api, ..Settings::default() };
-    app.github = Some(State::new(settings, cache.clone()));
-    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
-        |ui, app: &mut SheetApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let (port, got) = serve(move |got| {
+        if got.is("GET", "/repos/someone/notes/git/trees/main?recursive=1") {
+            ("200 OK", tree.as_bytes().to_vec())
+        } else if got.is("GET", "/repos/someone/notes/contents/.monun/Team.json?ref=main") {
+            ("200 OK", project.to_vec())
+        } else if got.is("GET", "/repos/someone/notes/contents/docs/plan.md?ref=main") {
+            ("200 OK", PLAN.as_bytes().to_vec())
+        } else {
+            ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec())
+        }
+    });
+    let cache = cache("project");
+    // Room for the group panel, the copies read-only as on a phone's screen.
+    let mut h = harness(port, &cache, true);
+    h.state_mut().github.as_mut().unwrap().editable = false;
     // The repository's project goes in use with the listing: its group shows in the group panel.
     until(&mut h, "the project", |h| h.state().ui.project.as_deref() == Some("Team"));
     assert_eq!(h.state().ui.group, "Plans");
@@ -176,7 +446,7 @@ fn a_repositorys_project_shows_its_groups_and_a_file_it_lacks_cant_be_picked() {
     assert_eq!(g.files.len(), 3, "{:?}", g.files);
     assert!(h.get_by_label("gone.xlsx").accesskit_node().is_disabled(), "still listed, still dimmed");
     // Nothing was asked for the files the repository lacks, and its project was never rewritten.
-    let asked: Vec<String> = got.try_iter().map(|r| r.lines().next().unwrap_or_default().to_string()).collect();
+    let asked: Vec<String> = got.try_iter().map(|r| r.line).collect();
     assert!(!asked.iter().any(|l| l.contains("gone.xlsx") || l.contains("local.sql")), "{asked:?}");
     let kept = cache.join("someone").join("notes").join("main").join(".monun").join("Team.json");
     assert_eq!(std::fs::read(&kept).unwrap(), project.to_vec());
@@ -185,7 +455,7 @@ fn a_repositorys_project_shows_its_groups_and_a_file_it_lacks_cant_be_picked() {
 
 #[test]
 fn a_repository_not_found_says_so_and_the_settings_are_kept_on_connect() {
-    let (port, _got) = github();
+    let (port, _got) = notes(Arc::new(Mutex::new(Vec::new())), |_| ("500 Internal Server Error", vec![]));
     let mut app = crate::common::app(Session::new());
     app.use_file_tabs();
     let mut st = State::new(Settings::default(), std::env::temp_dir().join("monun-github-none"));
