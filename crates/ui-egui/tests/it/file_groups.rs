@@ -621,8 +621,8 @@ fn going_to_another_group_folds_the_one_left_and_unfolds_the_new_one() {
 }
 
 #[test]
-fn a_group_opened_shows_its_folders_folded() {
-    let dir = folder("folders-folded");
+fn a_groups_folders_stay_as_they_were_left() {
+    let dir = folder("folders-kept");
     let mut h = harness(&[path(&dir, "a.xlsx"), path(&dir, "b.md")]);
     // Default group's b.md in a folder left unfolded.
     {
@@ -637,18 +637,27 @@ fn a_group_opened_shows_its_folders_folded() {
         h.state().ui.groups.iter().find(|g| g.name == "Default group").and_then(|g| g.folders.first()).map(|f| f.folded)
     };
     assert_eq!(api_folded(&h), Some(false));
-    // Away to another group and back: the folder shows folded, its file hidden in the panel.
+    let listed = shown(&h, "b.md");
+    let away_and_back = |h: &mut egui_kittest::Harness<'static, SheetApp>| {
+        groups::switch(h.state_mut(), Target::Group("SFR002".into()));
+        h.run_steps(3);
+        groups::switch(h.state_mut(), Target::Group("Default group".into()));
+        h.run_steps(4);
+    };
     groups::switch(h.state_mut(), Target::New { name: "SFR002".into(), take: false });
     h.run_steps(3);
     groups::switch(h.state_mut(), Target::Group("Default group".into()));
     h.run_steps(4);
-    assert_eq!(api_folded(&h), Some(true));
-    let open_and_listed = shown(&h, "b.md");
-    // A click unfolds it.
+    // Unfolded, it stays unfolded on coming back to its group: its file listed.
+    assert_eq!(api_folded(&h), Some(false));
+    assert_eq!(shown(&h, "b.md"), listed);
+    // Folded by a click, it stays folded.
     h.get_by_role_and_label(egui::accesskit::Role::Button, "API").click();
     h.run_steps(3);
-    assert_eq!(api_folded(&h), Some(false));
-    assert_eq!(shown(&h, "b.md"), open_and_listed + 1, "its file listed again");
+    assert_eq!(api_folded(&h), Some(true));
+    away_and_back(&mut h);
+    assert_eq!(api_folded(&h), Some(true));
+    assert_eq!(shown(&h, "b.md"), listed - 1, "its file hidden");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
