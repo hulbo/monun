@@ -146,10 +146,9 @@ Postman처럼 API를 보내고 응답을 봅니다. 요청은 `.http` 파일(VS 
   - 요청 칸은 내용만큼의 높이여서 응답이 바로 아래에 붙습니다(길면 화면의 60%까지 늘고 스크롤). 사이의 선을 끌면 높이를 정하고, 두 번 클릭하면 다시 내용에 맞춥니다.
 - **본문:** none · form-data · x-www-form-urlencoded · raw(Text · JavaScript · JSON · HTML · XML) · binary · GraphQL. JSON · XML은 '정렬'로 들여씁니다.
 - **응답:** 상태 · 걸린 시간 · 크기, 본문과 헤더. 본문은 JSON · XML · HTML · Text로 색을 입히고 정렬해 보여 줍니다('원본 그대로'도 가능).
-- **PDF 응답:** 보고서 서버처럼 PDF를 돌려주면(`Content-Type`이 `application/pdf`이거나, 다운로드 형식이라도 본문이 `%PDF-`로 시작하면) 본문 대신 'PDF · 크기'와 파일 이름을 보여 줍니다.
-  - **PDF로 열기:** 임시 폴더(`%TEMP%\monun-pdf`)에 저장해 이 PC의 PDF 프로그램으로 엽니다. 같은 이름의 파일이 아직 열려 있으면 `이름 (2).pdf`로 저장합니다. 하루 지난 파일은 지웁니다. 모눈이 이 PC의 PDF 프로그램이면 모눈의 PDF 탭으로 열리고, 그 임시 파일이 지워지면 그룹에서 알림 없이 빠집니다.
-  - **다른 이름으로 저장…:** 원하는 곳에 저장합니다.
-  - **파일 이름:** 응답의 `Content-Disposition` 파일 이름을 씁니다. 없으면 요청 본문에서 이름이 `filename`으로 끝나는 항목(`exportFileName` · `fileName` 등, 폼 · JSON · form-data)을 쓰고, 그것도 없으면 보낸 시각(`20260102-093015.pdf`)을 씁니다.
+- **PDF 응답:** 보고서 서버처럼 PDF를 돌려주면(`Content-Type`이 `application/pdf`이거나, 다운로드 형식이라도 본문이 `%PDF-`로 시작하면) 본문 칸에 그 PDF의 페이지를 칸 너비에 맞춰 바로 그립니다. 파일은 만들지 않고, 다음 응답이 오면 바뀝니다.
+  - **다른 이름으로 저장…:** 본문 위 오른쪽 단추로 원하는 곳에 저장합니다.
+  - **파일 이름:** 저장할 때 내놓는 이름입니다. 응답의 `Content-Disposition` 파일 이름을 씁니다. 없으면 요청 본문에서 이름이 `filename`으로 끝나는 항목(`exportFileName` · `fileName` 등, 폼 · JSON · form-data)을 쓰고, 그것도 없으면 보낸 시각(`20260102-093015.pdf`)을 씁니다.
 - **폴더의 변수와 공통 헤더:** 폴더 오른쪽 클릭 › 폴더 설정…에서 변수(`Domain`, `Token` 등)와 공통 헤더(`Authorization: Bearer {{Token}}`)를 정합니다.
   - 주소 · 헤더 · 본문에 `https://{{Domain}}/api/v1/orders/{{OrderNo}}`처럼 쓰면 값으로 바뀝니다.
   - 하위 폴더는 위 폴더의 값을 물려받고, 가까운 폴더 → 파일의 `@이름 = 값` → 요청 안의 값 순서로 우선합니다.

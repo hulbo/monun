@@ -1,20 +1,9 @@
 //! An answer that is a PDF (a report server's, say): told by its `Content-Type`, or by how it starts
 //! (`%PDF-`, for a server that sends it as `application/octet-stream` or as a download). The tab
-//! shows its size rather than its bytes as text, and opens it with the system's PDF program (a
-//! copy in [`folder`]) or saves it where it is asked to.
-
-use std::path::{Path, PathBuf};
+//! draws its pages in the answer's body from its bytes (no file is written,
+//! [`crate::pdf_view::Preview`]), and Save As keeps it, by the name [`file_name`] gives.
 
 use super::body::{Part, PartValue, Payload};
-
-/// The folder (in the system's temporary folder) the answers' PDFs are copied to, to be opened by
-/// the system's program: what the desktop's [`crate::Services::open_file`] opens, and nothing else.
-pub fn folder() -> PathBuf {
-    std::env::temp_dir().join("monun-pdf")
-}
-
-/// How long a copy in [`folder`] is kept: older ones go as a new one is written.
-const KEPT_SECS: u64 = 24 * 60 * 60;
 
 /// Whether an answer with `headers` and `body` is a PDF.
 pub fn is_pdf(headers: &[(String, String)], body: &[u8]) -> bool {
@@ -130,35 +119,6 @@ pub fn stamp() -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
-/// Writes `bytes` as `name` in [`folder`], to be opened: beside an older copy still open (a PDF
-/// program holds it) as `name (2).pdf` and so on. Copies older than a day go. Its path.
-pub fn temp_copy(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let dir = folder();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    forget_old(&dir);
-    let stem = name.strip_suffix(".pdf").or_else(|| name.strip_suffix(".PDF")).unwrap_or(name);
-    let mut last = String::new();
-    for n in 1..=20 {
-        let path = if n == 1 { dir.join(name) } else { dir.join(format!("{stem} ({n}).pdf")) };
-        match std::fs::write(&path, bytes) {
-            Ok(()) => return Ok(path),
-            Err(e) => last = format!("{}: {e}", path.display()),
-        }
-    }
-    Err(last)
-}
-
-/// Deletes the copies in `dir` older than [`KEPT_SECS`].
-fn forget_old(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > KEPT_SECS);
-        if old {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,21 +157,5 @@ mod tests {
         assert_eq!(name_hint(&Payload::Form { boundary: "x".into(), parts }).as_deref(), Some("c"));
         assert_eq!(name_hint(&Payload::Text("a=1&b=2".into())), None);
         assert_eq!(name_hint(&Payload::Empty), None);
-    }
-
-    #[test]
-    fn a_copy_takes_another_name_beside_one_it_cant_write() {
-        let name = format!("monun-test-{}.pdf", std::process::id());
-        let first = temp_copy(&name, b"%PDF-1").unwrap();
-        assert_eq!(first, folder().join(&name));
-        assert_eq!(std::fs::read(&first).unwrap(), b"%PDF-1");
-        // A folder in the way stands for a file a PDF program holds open.
-        let blocked = folder().join(format!("monun-test-{}-busy.pdf", std::process::id()));
-        std::fs::create_dir_all(&blocked).unwrap();
-        let second = temp_copy(&blocked.file_name().unwrap().to_string_lossy(), b"%PDF-2").unwrap();
-        assert_eq!(second, folder().join(format!("monun-test-{}-busy (2).pdf", std::process::id())));
-        let _ = std::fs::remove_file(first);
-        let _ = std::fs::remove_file(second);
-        let _ = std::fs::remove_dir(blocked);
     }
 }

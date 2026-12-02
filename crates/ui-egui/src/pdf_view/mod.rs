@@ -12,8 +12,11 @@
 //! sharp; while the zoom changes the old pixels are stretched, and drawn anew once it rests.
 
 mod outline;
+mod preview;
 mod render;
 mod text;
+
+pub use preview::Preview;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};

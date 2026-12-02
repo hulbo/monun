@@ -26,9 +26,6 @@ pub struct Services {
     /// insert into a subsequent dialog or open the image as a workbook.
     pub pick_picture_async: Option<Box<dyn Fn(Inbox)>>,
     pub open_url: Option<OpenUrl>,
-    /// Opens a file 모눈 wrote itself, an API answer's PDF in [`crate::api_view::pdf::folder`], with
-    /// the system's program for its type (the host opens nothing else).
-    pub open_file: Option<OpenUrl>,
     /// Publish HTML and its plain-text alternative together. `Ok` means the host owns the
     /// write (including any asynchronous fallback); an immediate error uses egui's text path.
     pub copy_html: Option<CopyHtml>,

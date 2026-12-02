@@ -21,6 +21,24 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
 
 pub(crate) fn tidy(_: &mut SheetApp, _: &egui::Context) {}
 
+/// A PDF to show from its bytes (an API answer's): here it only says it can't be shown.
+pub struct Preview;
+
+impl Preview {
+    pub fn new(_: std::sync::Arc<Vec<u8>>, _: &egui::Context) -> Preview {
+        Preview
+    }
+
+    pub fn pages(&self) -> Option<usize> {
+        None
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, lang: crate::i18n::Language) {
+        let t = Tokens::get(ui.ctx());
+        ui.label(egui::RichText::new(lang.tr("This version of Monun can't show PDF files.")).font(theme::ui_font(13.0)).color(t.text_dim));
+    }
+}
+
 pub fn spread(_: &SheetApp, _: u64) -> Option<bool> {
     None
 }

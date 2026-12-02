@@ -144,21 +144,44 @@ fn a_request_goes_with_its_folders_values_and_its_answer_shows() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A PDF of one page with a line of made-up text, its cross-reference table counted right.
+fn one_page_pdf() -> Vec<u8> {
+    let text = "BT /F1 18 Tf 40 110 Td (Sample receipt) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for off in offsets {
+        out.push_str(&format!("{off:010} 00000 n \n"));
+    }
+    out.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1));
+    out.into_bytes()
+}
+
 #[test]
-fn a_pdf_answer_shows_its_size_and_opens_or_saves_by_the_name_the_request_gives() {
+fn a_pdf_answer_shows_its_pages_in_the_body_and_saves_by_the_name_the_request_gives() {
     // A report server's answer: a PDF sent as a download, named by the request's form.
-    const PDF: &[u8] = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n";
-    let (port, got) = serve_raw("Content-Type: application/octet-stream\r\n".into(), PDF.to_vec());
+    let pdf = one_page_pdf();
+    let (port, got) = serve_raw("Content-Type: application/octet-stream\r\n".into(), pdf.clone());
     let text = format!(
         "### Receipt\nPOST http://127.0.0.1:{port}/export\nContent-Type: application/x-www-form-urlencoded\n\nreport=receipt.rpt\n&exportFileName=receipt%20A01\n&data={{\"n\":1}}\n"
     );
     let path = file("pdf", "report.http", &text);
     let saved_to = std::env::temp_dir().join(format!("monun-api-{}-pdf", std::process::id())).join("kept.pdf");
-    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let offered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let (o, f, to) = (opened.clone(), offered.clone(), saved_to.to_string_lossy().into_owned());
+    let (f, to) = (offered.clone(), saved_to.to_string_lossy().into_owned());
     let mut h = harness(&path, move |app| {
-        app.services.open_file = Some(Box::new(move |p: &str| o.lock().unwrap().push(p.to_string())));
         app.services.pick_save = Some(Box::new(move |name: &str| {
             f.lock().unwrap().push(name.to_string());
             Some(to.clone())
@@ -167,23 +190,25 @@ fn a_pdf_answer_shows_its_size_and_opens_or_saves_by_the_name_the_request_gives(
     send_and_wait(&mut h, "200 OK");
     let request = got.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(request.contains("exportFileName=receipt%20A01"), "{request}");
-    // Its size and name, not its bytes as text.
-    assert!(h.query_by_label(&format!("PDF · {} B", PDF.len())).is_some());
-    assert!(h.query_by_label("receipt A01.pdf").is_some());
+    // Its pages drawn in the body from its bytes, not its bytes as text; no file is written.
+    let uid = h.state().session.active().unwrap().uid;
+    for _ in 0..200 {
+        h.run_steps(1);
+        if monun_ui_egui::api_view::preview_pages(h.state(), uid).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(monun_ui_egui::api_view::preview_pages(h.state(), uid), Some(1));
+    assert!(h.query_by_label("PDF · receipt A01.pdf").is_some());
     assert!(h.query_by_label("Copy the answer").is_none(), "nothing to copy as text");
-    // Open PDF: a copy in the PDFs' folder, handed to the PDF program.
-    h.get_by_label("Open PDF").click();
-    h.run_steps(2);
-    let copy = monun_ui_egui::api_view::pdf::folder().join("receipt A01.pdf");
-    assert_eq!(*opened.lock().unwrap(), [copy.to_string_lossy().into_owned()]);
-    assert_eq!(std::fs::read(&copy).unwrap(), PDF);
+    assert_eq!(h.state().session.documents().len(), 1, "no tab opens for it");
     // Save As offers its name and writes it where asked.
     h.get_by_label("Save As…").click();
     h.run_steps(2);
     assert_eq!(*offered.lock().unwrap(), ["receipt A01.pdf"]);
-    assert_eq!(std::fs::read(&saved_to).unwrap(), PDF);
+    assert_eq!(std::fs::read(&saved_to).unwrap(), pdf);
     assert!(h.state().message.is_none());
-    let _ = std::fs::remove_file(copy);
     let _ = std::fs::remove_file(saved_to);
     let _ = std::fs::remove_file(&path);
 }

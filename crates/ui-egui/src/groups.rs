@@ -289,12 +289,8 @@ fn open_group(app: &mut SheetApp, g: &FileGroup) {
     }
 }
 
-/// Says which of a group's files could not be opened (and so were taken out of it). An API answer's
-/// PDF opened from its copy (kept a day in [`crate::api_view::pdf::folder`], and opened here when
-/// 모눈 is the PDF program) goes without a word.
+/// Says which of a group's files could not be opened (and so were taken out of it).
 fn tell_missing(app: &mut SheetApp, missing: &[String]) {
-    let copies = crate::api_view::pdf::folder();
-    let missing: Vec<&str> = missing.iter().map(String::as_str).filter(|p| !std::path::Path::new(p).starts_with(&copies)).collect();
     if missing.is_empty() {
         return;
     }

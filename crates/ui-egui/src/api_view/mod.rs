@@ -86,6 +86,8 @@ struct Tab {
     wrap: bool,
     /// The variables listed for a `{{…}}` clicked or typed.
     var_menu: Option<VarClick>,
+    /// The answer's PDF drawn in its body, from its bytes (made as it first shows).
+    preview: Option<crate::pdf_view::Preview>,
 }
 
 /// What an answer's body is shown as.
@@ -200,14 +202,14 @@ struct Shown {
     /// What it says it is (else reads as).
     format: Format,
     cut: bool,
-    /// A PDF: shown by its size, to open or save ([`pdf`]).
+    /// A PDF: drawn in the body, to save ([`pdf`]).
     pdf: Option<Pdf>,
 }
 
-/// An answer that is a PDF: the name it is kept by and its bytes.
+/// An answer that is a PDF: the name Save As offers and its bytes.
 struct Pdf {
     name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 }
 
 impl Shown {
@@ -276,8 +278,6 @@ enum Act {
     /// A folder's variable chosen to read: each variable of its name (folder and place), and
     /// whether it is read now (the one chosen; the others kept unread).
     UseVar(String, Vec<(u64, usize, bool)>),
-    /// The answer's PDF opened with the system's PDF program.
-    OpenPdf,
     /// The answer's PDF saved where Save As says.
     SavePdf,
 }
@@ -392,6 +392,11 @@ fn ready(scope: &Scope, file_vars: &[(String, String)], (req, base): (&Request, 
     }
 }
 
+/// How many pages the PDF the answer of `uid` brought shows in its body, once read.
+pub fn preview_pages(app: &SheetApp, uid: u64) -> Option<usize> {
+    app.api.tabs.get(&uid)?.preview.as_ref()?.pages()
+}
+
 /// Whether the tab of `uid` shows its file's text.
 pub fn raw(app: &SheetApp, uid: u64) -> bool {
     app.api.tabs.get(&uid).is_some_and(|t| t.raw)
@@ -421,7 +426,8 @@ pub(crate) fn new_request(app: &mut SheetApp, folder: Option<u64>) {
 
 /// Takes in the answer to the request of `uid`, once its thread left it.
 fn poll(app: &mut SheetApp, uid: u64, ctx: &egui::Context) {
-    let Some(call) = app.api.tabs.get_mut(&uid).and_then(|t| t.call.as_mut()) else { return };
+    let Some(tab) = app.api.tabs.get_mut(&uid) else { return };
+    let Some(call) = tab.call.as_mut() else { return };
     let Some(slot) = &call.slot else { return };
     let taken = slot.lock().ok().and_then(|mut s| s.take());
     match taken {
@@ -429,6 +435,8 @@ fn poll(app: &mut SheetApp, uid: u64, ctx: &egui::Context) {
             call.slot = None;
             let named = (call.hint.as_deref(), call.sent.as_str());
             call.done = Some(Done { result: result.map(|a| shown(a, named)), ms });
+            // The pages of an answer before go with it.
+            tab.preview = None;
         }
         // The time on the way counts up.
         None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
@@ -442,7 +450,7 @@ fn shown(a: Answer, named: (Option<&str>, &str)) -> Shown {
     if !a.cut && pdf::is_pdf(&a.headers, &a.body) {
         let name = pdf::file_name(&a.headers, named.0, named.1);
         let (size, raw) = (a.body.len(), format!("PDF · {}", size_text(a.body.len())));
-        let pdf = Some(Pdf { name, bytes: a.body });
+        let pdf = Some(Pdf { name, bytes: Arc::new(a.body) });
         return Shown {
             status: a.status,
             reason: a.reason,
@@ -632,8 +640,17 @@ pub fn show(app: &mut SheetApp, outer: &mut Ui, (uid, sheet): (u64, usize)) {
         app.api.request_h = h;
     }
     // The answer of the request shown (another's waits until it shows again).
+    // A PDF answer's pages, read from its bytes as it first shows.
+    let mut preview = app.api.tabs.get_mut(&uid).and_then(|tab| tab.preview.take());
     let call = app.api.tabs.get(&uid).and_then(|tab| tab.call.as_ref()).filter(|c| c.index == index);
-    answer(ui, (uid, lang, &t), call, (&mut answer_view, &mut look), &mut acts);
+    let pdf = call.and_then(|c| c.done.as_ref()).and_then(|d| d.result.as_ref().ok()).and_then(|s| s.pdf.as_ref());
+    if let (None, Some(pdf)) = (&preview, pdf) {
+        preview = Some(crate::pdf_view::Preview::new(pdf.bytes.clone(), &ctx));
+    }
+    answer(ui, (uid, lang, &t), call, (&mut answer_view, &mut look), preview.as_mut(), &mut acts);
+    if let Some(tab) = app.api.tabs.get_mut(&uid) {
+        tab.preview = preview;
+    }
     // A click on a `{{…}}` (or Ctrl+Space) lists the variables; an edit closes the list (but for
     // one typed, which it follows), and a switch its field didn't take (it went out of view) is
     // dropped.
@@ -715,7 +732,6 @@ fn finish(app: &mut SheetApp, uid: u64, (text, edited): (&str, Option<(String, u
                 }
                 crate::groups::persist(app);
             }
-            Act::OpenPdf => open_pdf(app, uid),
             Act::SavePdf => save_pdf(app, uid),
             Act::Pick(i) => {
                 let tab = app.api.tabs.entry(uid).or_default();
@@ -1485,6 +1501,7 @@ fn answer(
     (uid, lang, t): (u64, crate::i18n::Language, &Tokens),
     call: Option<&Call>,
     (view, look): (&mut AnswerView, &mut Look),
+    preview: Option<&mut crate::pdf_view::Preview>,
     acts: &mut Vec<Act>,
 ) {
     let Some(call) = call else {
@@ -1535,8 +1552,12 @@ fn answer(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // A PDF isn't text to copy or lay out: its body offers to open or save it.
-            if shown.pdf.is_some() {
+            // A PDF isn't text to copy or lay out: its pages show below, to save as a file.
+            if let Some(pdf) = &shown.pdf {
+                if ui.button(lang.tr("Save As…")).on_hover_text(lang.tr("Saves the PDF the server answered")).clicked() {
+                    acts.push(Act::SavePdf);
+                }
+                ui.add(egui::Label::new(RichText::new(format!("PDF · {}", pdf.name)).color(t.text_dim)).truncate());
                 return;
             }
             if crate::widgets::icon_button(ui, Icon::Copy, t.text_dim, lang.tr("Copy the answer"), vec2(24.0, 22.0)).clicked() {
@@ -1563,7 +1584,11 @@ fn answer(
     });
     ui.add_space(4.0);
     match view {
-        AnswerView::Body if shown.pdf.is_some() => pdf_body(ui, shown, (lang, t), acts),
+        AnswerView::Body if shown.pdf.is_some() => {
+            if let Some(p) = preview {
+                p.show(ui, lang);
+            }
+        }
         AnswerView::Body => code_view(ui, (uid, t), text, format.lang(), look.wrap, lang),
         AnswerView::Headers => {
             egui::ScrollArea::both().id_salt(("monun.api.answer_headers", uid)).auto_shrink([false, false]).show(ui, |ui| {
@@ -1579,59 +1604,11 @@ fn answer(
     }
 }
 
-/// An answer that is a PDF: not its bytes as text but what it is, its size and the name it is
-/// kept by, with Open PDF (the system's PDF program) and Save As.
-fn pdf_body(ui: &mut Ui, shown: &Shown, (lang, t): (crate::i18n::Language, &Tokens), acts: &mut Vec<Act>) {
-    let Some(pdf) = &shown.pdf else { return };
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-        crate::icons::paint(ui.painter(), r, Icon::Pdf, t.accent);
-        ui.label(RichText::new(&shown.raw).font(theme::ui_bold(14.0)).color(t.text));
-    });
-    ui.add(egui::Label::new(RichText::new(&pdf.name).color(t.text_dim)).selectable(true));
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let open = egui::Button::new(RichText::new(lang.tr("Open PDF")).color(t.on_accent).strong()).fill(t.accent);
-        if ui.add(open).on_hover_text(lang.tr("Opens it with the PDF program of this PC")).clicked() {
-            acts.push(Act::OpenPdf);
-        }
-        if ui.button(lang.tr("Save As…")).clicked() {
-            acts.push(Act::SavePdf);
-        }
-    });
-}
-
-/// The PDF the answer of `uid` brought, with the name it is kept by.
-fn answer_pdf(app: &SheetApp, uid: u64) -> Option<(String, Vec<u8>)> {
+/// The PDF the answer of `uid` brought, with the name Save As offers.
+fn answer_pdf(app: &SheetApp, uid: u64) -> Option<(String, Arc<Vec<u8>>)> {
     let call = app.api.tabs.get(&uid)?.call.as_ref()?;
     let pdf = call.done.as_ref()?.result.as_ref().ok()?.pdf.as_ref()?;
     Some((pdf.name.clone(), pdf.bytes.clone()))
-}
-
-/// Open PDF: the answer's PDF copied into [`pdf::folder`] and opened there by the system's PDF
-/// program (the host's [`crate::Services::open_file`]).
-fn open_pdf(app: &mut SheetApp, uid: u64) {
-    let Some((name, bytes)) = answer_pdf(app, uid) else { return };
-    let lang = app.ui.language;
-    if app.services.open_file.is_none() {
-        // A host without a PDF program to hand it to (the web app's browser downloads it).
-        match &app.services.download {
-            Some(download) => download(&name, &bytes),
-            None => app.alert(lang.tr("This app can't open a PDF with another program.").to_string()),
-        }
-        return;
-    }
-    match pdf::temp_copy(&name, &bytes) {
-        Ok(path) => {
-            if let Some(open) = &app.services.open_file {
-                open(&path.to_string_lossy());
-            }
-            let note = lang.tr("Opening {name}…").replace("{name}", &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name));
-            app.toast = Some((note, crate::now_ms()));
-        }
-        Err(e) => app.alert(format!("{}\n{e}", lang.tr("The PDF couldn't be written to open it."))),
-    }
 }
 
 /// Save As for the answer's PDF: where the save dialog says, its name offered.
@@ -1645,7 +1622,7 @@ fn save_pdf(app: &mut SheetApp, uid: u64) {
         return;
     };
     let Some(path) = pick(&name) else { return };
-    match std::fs::write(&path, &bytes) {
+    match std::fs::write(&path, bytes.as_slice()) {
         Ok(()) => app.toast = Some((format!("{} {path}", lang.tr("Saved:")), crate::now_ms())),
         Err(e) => app.alert(format!("{}\n{path}: {e}", lang.tr("The PDF couldn't be saved."))),
     }
