@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app icon's sheet of grid paper, its selected cell and fill handle, as monun.svg draws them
+     (the same 512-unit coordinates), shrunk to 48dp in the middle of the 108dp layer: inside the
+     66dp circle every launcher's crop keeps. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.6321"
+        android:scaleY="0.6321">
+        <path
+            android:fillColor="#FBFAF5"
+            android:pathData="M106,76H406A30,30 0,0 1,436 106V406A30,30 0,0 1,406 436H106A30,30 0,0 1,76 406V106A30,30 0,0 1,106 76Z" />
+        <path
+            android:strokeColor="#A8DCBC"
+            android:strokeWidth="12"
+            android:pathData="M166,76V436M256,76V436M346,76V436M76,166H436M76,256H436M76,346H436" />
+        <path
+            android:fillColor="#1F9D55"
+            android:pathData="M166,166h90v90h-90z" />
+        <path
+            android:strokeColor="#0F5C30"
+            android:strokeWidth="14"
+            android:pathData="M166,166h90v90h-90z" />
+        <path
+            android:fillColor="#0F5C30"
+            android:strokeColor="#FBFAF5"
+            android:strokeWidth="8"
+            android:pathData="M238,238h36v36h-36z" />
+    </group>
+</vector>

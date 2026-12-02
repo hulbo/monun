@@ -38,6 +38,9 @@ workbooks) is original and has no file to list.
 | `assets/app-icon/hicolor/512x512/apps/kr.hulbo.monun.png` | Authors credited in `NOTICE` | rendered from monun.svg | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) | Linux hicolor render |
 | `assets/app-icon/hicolor/scalable/apps/kr.hulbo.monun.svg` | Authors credited in `NOTICE` | copy of monun.svg | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) | Linux scalable icon |
 | `assets/app-icon/README.md` | Authors credited in `NOTICE` | original | MIT OR Apache-2.0 | Icon documentation |
+| `apps/monun-android/res/mipmap-anydpi-v26/ic_launcher.xml` | Authors credited in `NOTICE` | original | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) | Android launcher icon (adaptive: the green tile and the grid paper) |
+| `apps/monun-android/res/drawable/ic_launcher_foreground.xml` | Authors credited in `NOTICE` | drawn from monun.svg (its paths as an Android vector drawable) | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) | Android launcher icon's grid paper |
+| `apps/monun-android/res/drawable/ic_launcher_monochrome.xml` | Authors credited in `NOTICE` | drawn from monun.svg (its outline, grid and cell in one colour) | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) | Android themed icon (Android 13) |
 | `assets/app-icon/LICENSE.txt` | (licence text) | original | — | Licence of the app icon files |
 | `docs/images/main.png` | Authors credited in `NOTICE` | original (a screenshot of Monun; the sample data and names are made up) | MIT OR Apache-2.0 | README screenshot: a workbook and the group panel |
 | `docs/images/source.png` | Authors credited in `NOTICE` | original (a screenshot of Monun; the sample data and names are made up) | MIT OR Apache-2.0 | README screenshot: a Java source file |

@@ -20,5 +20,6 @@ and `monun.icns` from the 128–1024 px macOS renders as PNG entries (`ic07`–`
 | `hicolor/<size>/apps/kr.hulbo.monun.png` | Linux icon theme, 16–512 px; the 256 px one is also the runtime window icon |
 | `hicolor/scalable/apps/kr.hulbo.monun.svg` | Linux scalable icon |
 | `LICENSE.txt` | MIT OR Apache-2.0 |
+| `apps/monun-android/res/` | Android launcher icon: an adaptive icon of the green tile (`values/colors.xml`) and the grid paper as a vector drawable (`drawable/ic_launcher_foreground.xml`, monun.svg's paths shrunk to 48dp in the 108dp layer, inside every launcher's crop), with a one-colour layer for themed icons (`drawable/ic_launcher_monochrome.xml`). Edit them by hand with monun.svg. |
 
 The app ID is `kr.hulbo.monun`. `cargo xtask ico` packs square PNGs (≤ 256 px) into the `.ico`.

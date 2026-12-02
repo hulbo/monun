@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app icon in one colour, for themed icons (Android 13): the sheet's outline, its grid and
+     the selected cell with its fill handle, placed as the foreground layer places the sheet. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.6321"
+        android:scaleY="0.6321">
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="20"
+            android:pathData="M106,76H406A30,30 0,0 1,436 106V406A30,30 0,0 1,406 436H106A30,30 0,0 1,76 406V106A30,30 0,0 1,106 76Z" />
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="12"
+            android:pathData="M166,76V436M256,76V436M346,76V436M76,166H436M76,256H436M76,346H436" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M166,166h90v90h-90zM234,234h44v44h-44z" />
+    </group>
+</vector>
