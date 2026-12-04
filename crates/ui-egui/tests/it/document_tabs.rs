@@ -131,6 +131,48 @@ fn mermaid_blocks_show_as_diagrams_and_errors_as_messages() {
 
 #[cfg(feature = "diagrams")]
 #[test]
+fn a_right_click_on_a_diagram_saves_it_as_a_picture() {
+    use egui_kittest::kittest::NodeT as _;
+    use std::sync::{Arc, Mutex};
+    let dir = std::env::temp_dir().join(format!("monun-diagram-picture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = with_document("```mermaid\nflowchart TD\n  A[start] --> B[end]\n```\n");
+    // The picker offers the name; the test answers with a file of the type it wants next.
+    let offered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let answer = Arc::new(Mutex::new(dir.join("flow.png")));
+    let (o, a) = (offered.clone(), answer.clone());
+    h.state_mut().services.pick_save = Some(Box::new(move |name: &str| {
+        o.lock().unwrap().push(name.to_string());
+        Some(a.lock().unwrap().to_string_lossy().into_owned())
+    }));
+    assert!(wait_for(&mut h, "Diagram"), "the flowchart is drawn");
+    let shown = h.get_by_label("Diagram").rect();
+    h.get_by_label("Diagram").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Save as Picture…").click();
+    h.run_steps(3);
+    assert_eq!(*offered.lock().unwrap(), ["Diagram.png"]);
+    // A PNG at twice its own size (shown at 100% here).
+    let png = image::open(dir.join("flow.png")).unwrap();
+    assert!((png.width() as f32 - shown.width() * 2.0).abs() <= 4.0, "{} px for {shown:?}", png.width());
+    assert!(png.to_rgba8().pixels().all(|p| p.0[3] == 255), "on its background");
+
+    // In its own window too; a name ending in .svg saves its SVG.
+    *answer.lock().unwrap() = dir.join("flow.svg");
+    h.get_by_label("Open in its own window").click();
+    h.run_steps(3);
+    let window = h.get_all_by_label("Diagram").filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Image).find(|n| n.rect() != shown);
+    window.expect("the window's diagram").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Save as Picture…").click();
+    h.run_steps(3);
+    let svg = std::fs::read_to_string(dir.join("flow.svg")).unwrap();
+    assert!(svg.starts_with("<svg") && svg.contains("start"), "{svg:.80}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "diagrams")]
+#[test]
 fn fit_width_centres_a_diagram_at_its_own_size() {
     let mut h = with_document("```mermaid\nflowchart TD\n  A[start] --> B[end]\n```\n");
     assert!(wait_for(&mut h, "Diagram"), "the flowchart is drawn");

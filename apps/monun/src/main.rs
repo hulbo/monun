@@ -382,6 +382,15 @@ fn services() -> Services {
                     .save_file()
                     .and_then(|p| p.to_str().map(str::to_string));
             }
+            // A picture (a diagram's Save as Picture) is a PNG or an SVG, nothing else.
+            const PICTURES: [(&str, &str); 2] = [("PNG Picture (.png)", "png"), ("SVG Picture (.svg)", "svg")];
+            if let Some(ext) = named.as_deref().filter(|e| PICTURES.iter().any(|(_, x)| x == e)) {
+                let mut dialog = rfd::FileDialog::new().set_file_name(format!("{stem}.{ext}"));
+                for (label, x) in PICTURES.iter().filter(|(_, x)| *x == ext).chain(PICTURES.iter().filter(|(_, x)| *x != ext)) {
+                    dialog = dialog.add_filter(*label, &[*x]);
+                }
+                return dialog.save_file().and_then(|p| p.to_str().map(str::to_string));
+            }
             let ext = named.filter(|e| TYPES.iter().any(|(_, x)| x == e));
             let ext = ext.unwrap_or_else(|| "xlsx".to_string());
             let mut dialog = rfd::FileDialog::new().set_file_name(format!("{stem}.{ext}"));

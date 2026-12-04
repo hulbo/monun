@@ -1,6 +1,6 @@
 //! The rendered document: Markdown blocks laid out with the interface's fonts. Links, task boxes,
-//! a double-click (go to that line in the editor) and a right click's Add Memo come back as an
-//! [`Action`].
+//! a double-click (go to that line in the editor) and a right click's Add Memo or a diagram's Save
+//! as Picture come back as an [`Action`].
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -23,6 +23,8 @@ pub enum Action {
     Memo(usize),
     /// Link the paragraph starting on this line to a file.
     LinkFile(usize),
+    /// Save the diagram of this Mermaid text as a picture.
+    SavePicture(String),
 }
 
 /// How to draw: the zoom, the theme, the language, the fields' values and the text being looked
@@ -45,6 +47,8 @@ pub struct Look<'a> {
     /// A right click offers Add Memo: `Some(true)` on a saved Markdown file, `Some(false)` (the
     /// item greyed) on one not saved yet, `None` (no menu) elsewhere.
     pub memos: Option<bool>,
+    /// A right click on a diagram offers Save as Picture: the host can save files.
+    pub save_pictures: bool,
 }
 
 /// Found text's tint.
@@ -78,14 +82,26 @@ pub struct Shown {
 }
 
 /// An element's clicks: a double-click goes to its line in the editor, a right click offers Add
-/// Memo and Link to File on it. Its place is kept for the memos' marks.
-fn clicks(resp: &egui::Response, line: usize, cx: &Cx, out: &mut Out) {
+/// Memo and Link to File on it, and Save as Picture first on a diagram (`picture`, its Mermaid
+/// text). Its place is kept for the memos' marks.
+fn clicks(resp: &egui::Response, line: usize, cx: &Cx, out: &mut Out, picture: Option<&str>) {
     if resp.double_clicked() {
         out.action = Some(Action::Goto(line));
     }
     out.lines.push((line, resp.rect));
-    if let Some(saved) = cx.memos {
-        resp.context_menu(|ui| {
+    if cx.memos.is_none() && picture.is_none() {
+        return;
+    }
+    resp.context_menu(|ui| {
+        if let Some(source) = picture {
+            if ui.button(cx.lang.tr("Save as Picture…")).clicked() {
+                out.action = Some(Action::SavePicture(source.to_owned()));
+            }
+            if cx.memos.is_some() {
+                ui.separator();
+            }
+        }
+        if let Some(saved) = cx.memos {
             let item = ui.add_enabled(saved, egui::Button::new(cx.lang.tr("Add Memo")));
             let item = item.on_disabled_hover_text(cx.lang.tr("Save the file to put memos on its paragraphs."));
             if item.clicked() {
@@ -96,8 +112,8 @@ fn clicks(resp: &egui::Response, line: usize, cx: &Cx, out: &mut Out) {
             if item.on_hover_text(cx.lang.tr("Shows in the margin; a click opens the file, and the mouse's Back button comes back.")).clicked() {
                 out.action = Some(Action::LinkFile(line));
             }
-        });
-    }
+        }
+    });
 }
 
 /// The heights of the rendered document's top-level blocks as last laid out, for one parse of the
@@ -245,7 +261,7 @@ fn pictures(ui: &mut Ui, spans: &[Span], cx: &Look, line: usize, out: &mut Out) 
         }
         let alt = if s.text.is_empty() { image.alt.clone() } else { s.text.clone() };
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &alt));
-        clicks(&resp, line, cx, out);
+        clicks(&resp, line, cx, out, None);
         ui.add_space(4.0 * cx.z);
     }
 }
@@ -305,9 +321,9 @@ fn list_item(ui: &mut Ui, item: &Item, number: Option<u64>, cx: &Cx, out: &mut O
 
 fn code(ui: &mut Ui, lang: &str, text: &str, line: usize, cx: &Cx, out: &mut Out) {
     if lang == "mermaid"
-        && let Some(resp) = diagram::show(ui, out.diagrams, text, cx.z, cx.t, cx.lang, cx.full)
+        && let Some((resp, draws)) = diagram::show(ui, out.diagrams, text, cx.z, cx.t, cx.lang, cx.full)
     {
-        clicks(&resp, line, cx, out);
+        clicks(&resp, line, cx, out, (draws && cx.save_pictures).then_some(text));
         return;
     }
     let t = cx.t;
@@ -328,7 +344,7 @@ fn code(ui: &mut Ui, lang: &str, text: &str, line: usize, cx: &Cx, out: &mut Out
             });
         })
         .response;
-    clicks(&resp, line, cx, out);
+    clicks(&resp, line, cx, out, None);
 }
 
 /// How long a code block's Copy button says it copied.
@@ -570,5 +586,5 @@ fn rich_line(ui: &mut Ui, spans: &[Span], cx: &Cx, font: FontSpec, color: Color3
         }
         resp.clone().on_hover_text(l);
     }
-    clicks(&resp, line, cx, out);
+    clicks(&resp, line, cx, out, None);
 }

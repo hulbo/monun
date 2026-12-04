@@ -662,7 +662,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     if let Some((d, line)) = app.doc_view.top {
         app.doc_view.tops.insert(d, line);
     }
-    diagram::zoom_window(ui.ctx(), &mut app.doc_view.diagrams, app.ui.language, app.window_icon.clone());
+    let save = can_save_pictures(app);
+    if let Some(source) = diagram::zoom_window(ui.ctx(), &mut app.doc_view.diagrams, app.ui.language, app.window_icon.clone(), save) {
+        save_picture(app, ui.ctx(), &source);
+    }
     idle_commit(app, ui.ctx());
 }
 
@@ -1224,6 +1227,7 @@ fn view(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
         full: chosen_view(app).1,
         plain_fields: markdown_file(app),
         memos: memo_menu(app),
+        save_pictures: can_save_pictures(app),
     };
     let lead = 24.0 * z;
     // Each document keeps its own place.
@@ -1345,6 +1349,7 @@ fn edit(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
         full: chosen_view(app).1,
         plain_fields: markdown_file(app),
         memos: memo_menu(app),
+        save_pictures: can_save_pictures(app),
     };
     let lead = 16.0 * z;
     let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(20.0, 0.0))));
@@ -1401,11 +1406,51 @@ fn act(app: &mut SheetApp, ctx: &egui::Context, action: Option<preview::Action>,
         Some(preview::Action::Link(target)) => follow_link(app, ctx, &target),
         Some(preview::Action::Memo(line)) => crate::memos::start(app, line),
         Some(preview::Action::LinkFile(line)) => crate::memos::start_link(app, line),
+        Some(preview::Action::SavePicture(source)) => save_picture(app, ctx, &source),
         Some(preview::Action::Goto(line)) if mode != Mode::View => {
             app.doc_view.goto_line = Some(line);
             app.doc_view.focus_editor = true;
         }
         _ => {}
+    }
+}
+
+/// Whether a right click on a diagram offers Save as Picture: the host asks where to save (the
+/// desktop) or hands files to the user (the web).
+fn can_save_pictures(app: &SheetApp) -> bool {
+    app.services.pick_save.is_some() || app.services.download.is_some()
+}
+
+/// Save as Picture on a diagram (`source`, its Mermaid text): asks where, a PNG offered (an SVG when
+/// the name chosen ends in .svg), and writes it there in the theme it shows in.
+fn save_picture(app: &mut SheetApp, ctx: &egui::Context, source: &str) {
+    let lang = app.ui.language;
+    let dark = Tokens::get(ctx).dark;
+    let name = format!("{}.png", lang.tr("Diagram"));
+    let Some(pick) = &app.services.pick_save else {
+        match (diagram::picture(source, dark, false), &app.services.download) {
+            (Ok(bytes), Some(download)) => download(&name, &bytes),
+            (Err(e), _) => app.alert(format!(
+                "{}
+{e}",
+                lang.tr("The picture couldn't be saved.")
+            )),
+            _ => {}
+        }
+        return;
+    };
+    let Some(path) = pick(&name) else { return };
+    let chosen = std::path::Path::new(&path);
+    let svg = chosen.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|x| x.eq_ignore_ascii_case("svg"));
+    // Any other name chosen (none, or a workbook's the picker offered) is written as a PNG.
+    let path = if svg { path } else { chosen.with_extension("png").to_string_lossy().into_owned() };
+    match diagram::picture(source, dark, svg).and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string())) {
+        Ok(()) => app.toast = Some((format!("{} {path}", lang.tr("Saved:")), now_ms())),
+        Err(e) => app.alert(format!(
+            "{}
+{path}: {e}",
+            lang.tr("The picture couldn't be saved.")
+        )),
     }
 }
 

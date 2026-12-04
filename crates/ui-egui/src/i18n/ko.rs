@@ -2129,6 +2129,8 @@ const MORE: &[(&str, &str)] = &[
     ("Fit Page", "쪽 맞춤"),
     ("Show a whole page in the window", "쪽 하나가 창에 다 보이게 맞춤"),
     ("The PDF couldn't be saved.", "PDF를 저장하지 못했습니다."),
+    ("Save as Picture…", "그림으로 저장…"),
+    ("The picture couldn't be saved.", "그림을 저장하지 못했습니다."),
     ("Only its start shows here; Copy takes it all.", "앞부분만 표시했습니다. 복사하면 전체가 복사됩니다."),
     ("from the folder", "폴더에서"),
     ("the request's own goes instead", "요청의 헤더가 대신 감"),

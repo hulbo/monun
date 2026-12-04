@@ -1,7 +1,8 @@
 //! Mermaid blocks in the rendered document. Each is drawn on a worker thread
 //! (`monun_markdown::diagram`) at the pixel size it shows at, so its lines and labels stay sharp,
 //! and kept as a texture by its source, scale and theme; the button above it at its right opens it
-//! in a window of its own ([`zoom_window`]). Without the `diagrams` feature (the web build) a Mermaid block shows as code.
+//! in a window of its own ([`zoom_window`]). A right click on it, there or in its window, offers Save
+//! as Picture ([`picture`]). Without the `diagrams` feature (the web build) a Mermaid block shows as code.
 
 use std::collections::HashMap;
 
@@ -78,16 +79,17 @@ const KEEP: usize = 48;
 
 /// Draws the diagram of `source` (a Mermaid block's text), or `None` when this build draws none.
 #[cfg(not(feature = "diagrams"))]
-pub fn show(_ui: &mut Ui, _cache: &mut Cache, _source: &str, _z: f32, _t: &Tokens, _lang: Language, _fill: bool) -> Option<egui::Response> {
+pub fn show(_ui: &mut Ui, _cache: &mut Cache, _source: &str, _z: f32, _t: &Tokens, _lang: Language, _fill: bool) -> Option<(egui::Response, bool)> {
     None
 }
 
 /// Draws the diagram of `source` (a Mermaid block's text): the picture once it is drawn, a note
 /// while it is being drawn, or the syntax error. It shows at its own size times the zoom, narrowed
 /// to the width; with `fill` (Fit Width) centred in it, never grown to it: a narrow flowchart
-/// widened to the page would be drawn huge.
+/// widened to the page would be drawn huge. With its response comes whether it draws (it can be
+/// saved as a picture): not when it has an error.
 #[cfg(feature = "diagrams")]
-pub fn show(ui: &mut Ui, cache: &mut Cache, source: &str, z: f32, t: &Tokens, lang: Language, fill: bool) -> Option<egui::Response> {
+pub fn show(ui: &mut Ui, cache: &mut Cache, source: &str, z: f32, t: &Tokens, lang: Language, fill: bool) -> Option<(egui::Response, bool)> {
     use std::hash::{Hash, Hasher};
     let ctx = ui.ctx().clone();
     cache.receive(&ctx);
@@ -126,6 +128,7 @@ pub fn show(ui: &mut Ui, cache: &mut Cache, source: &str, z: f32, t: &Tokens, la
         Some(State::Failed(e)) => State::Failed(e.clone()),
         _ => State::Pending,
     };
+    let draws = !matches!(state, State::Failed(_));
     let resp = match state {
         State::Ready(texture) => {
             // At its own pixels when it was drawn for this width, else stretched to the width.
@@ -179,7 +182,56 @@ pub fn show(ui: &mut Ui, cache: &mut Cache, source: &str, z: f32, t: &Tokens, la
             .response
         }
     };
-    Some(resp)
+    Some((resp, draws))
+}
+
+/// How much larger than its own size a diagram is saved as a PNG: sharp when it is enlarged,
+/// printed or shown on a screen at 200%.
+#[cfg(feature = "diagrams")]
+const PICTURE_SCALE: f32 = 2.0;
+
+/// The diagram of `source` as a picture file's bytes, in the theme it shows in: its SVG with
+/// `svg`, else a PNG at twice its own size (no larger than the drawing's limit).
+#[cfg(feature = "diagrams")]
+pub fn picture(source: &str, dark: bool, svg: bool) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    if svg {
+        return monun_markdown::diagram::svg(source, dark).map(String::into_bytes);
+    }
+    let image = monun_markdown::diagram::render(source, monun_markdown::diagram::Options { dark, scale: PICTURE_SCALE })?;
+    // The drawing's pixels are premultiplied; a PNG's are not. Its edges, which the drawing's
+    // background (its corner's colour) covers only in part as the size is rounded up to whole
+    // pixels, are laid on that background.
+    let mut rgba = image.rgba;
+    let back = rgba.get(..4).and_then(|c| <[u8; 4]>::try_from(c).ok()).filter(|c| c[3] == 255);
+    for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
+        if *a == 255 {
+            continue;
+        }
+        let cover = u16::from(*a);
+        match back {
+            Some([br, bg, bb, _]) => {
+                let over = |c: u8, under: u8| (u16::from(c) + (u16::from(under) * (255 - cover) + 127) / 255).min(255) as u8;
+                (*r, *g, *b, *a) = (over(*r, br), over(*g, bg), over(*b, bb), 255);
+            }
+            None if cover > 0 => {
+                let un = |c: u8| ((u16::from(c) * 255 + cover / 2) / cover).min(255) as u8;
+                (*r, *g, *b) = (un(*r), un(*g), un(*b));
+            }
+            None => {}
+        }
+    }
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(&rgba, image.width, image.height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// See the other `picture`: this build draws no diagrams.
+#[cfg(not(feature = "diagrams"))]
+pub fn picture(_source: &str, _dark: bool, _svg: bool) -> Result<Vec<u8>, String> {
+    Err("This build draws no diagrams.".to_owned())
 }
 
 #[cfg(feature = "diagrams")]
@@ -250,14 +302,29 @@ impl Cache {
 /// The diagram's own window, after a click on it: a window of the system's (moved, resized and
 /// maximized as any other), the whole diagram fitted in it at first. Ctrl+wheel, the − and +
 /// buttons and Ctrl+−, Ctrl++ zoom; a drag moves it about; a double-click or Ctrl+0 fits it again.
+/// With `save`, a right click offers Save as Picture: then it returns the diagram's text to save.
 /// Esc or the window's close button closes it.
 #[cfg(not(feature = "diagrams"))]
-pub fn zoom_window(_ctx: &egui::Context, _cache: &mut Cache, _lang: Language, _icon: Option<std::sync::Arc<egui::IconData>>) {}
+pub fn zoom_window(
+    _ctx: &egui::Context,
+    _cache: &mut Cache,
+    _lang: Language,
+    _icon: Option<std::sync::Arc<egui::IconData>>,
+    _save: bool,
+) -> Option<String> {
+    None
+}
 
 /// See the other `zoom_window`.
 #[cfg(feature = "diagrams")]
-pub fn zoom_window(ctx: &egui::Context, cache: &mut Cache, lang: Language, icon: Option<std::sync::Arc<egui::IconData>>) {
-    let Some(z) = cache.zoomed.as_ref() else { return };
+pub fn zoom_window(
+    ctx: &egui::Context,
+    cache: &mut Cache,
+    lang: Language,
+    icon: Option<std::sync::Arc<egui::IconData>>,
+    save: bool,
+) -> Option<String> {
+    let z = cache.zoomed.as_ref()?;
     let mut builder = egui::ViewportBuilder::default()
         .with_title(lang.tr("Diagram"))
         .with_inner_size(z.size)
@@ -270,10 +337,13 @@ pub fn zoom_window(ctx: &egui::Context, cache: &mut Cache, lang: Language, icon:
         builder = builder.with_icon(icon);
     }
     let id = egui::ViewportId::from_hash_of("monun.diagram_window");
-    let close = ctx.show_viewport_immediate(id, builder, |ui, _class| window_ui(ui, cache, lang));
+    let mut wanted = false;
+    let close = ctx.show_viewport_immediate(id, builder, |ui, _class| window_ui(ui, cache, lang, save.then_some(&mut wanted)));
+    let source = cache.zoomed.as_ref().filter(|_| wanted).map(|z| z.text.clone());
     if close {
         cache.zoomed = None;
     }
+    source
 }
 
 /// The diagram window's zoom: how small and large it goes (points per SVG unit), and the most a
@@ -296,9 +366,10 @@ enum ZoomTo {
     Exactly(f32),
 }
 
-/// The diagram window's content. Returns whether it is to close.
+/// The diagram window's content. Returns whether it is to close. With `save`, a right click
+/// offers Save as Picture, which sets it.
 #[cfg(feature = "diagrams")]
-fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language) -> bool {
+fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language, save: Option<&mut bool>) -> bool {
     use egui::{Key as K, Modifiers, Sense, pos2, vec2};
     let ctx = ui.ctx().clone();
     cache.receive(&ctx);
@@ -432,6 +503,13 @@ fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language) -> bool {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         fit_again = resp.double_clicked();
+        if let Some(save) = save {
+            resp.context_menu(|ui| {
+                if ui.button(lang.tr("Save as Picture…")).clicked() {
+                    *save = true;
+                }
+            });
+        }
     });
     if let Some(z) = cache.zoomed.as_mut() {
         z.last = Some((out.inner_rect, out.state.clamped_offset()));
