@@ -408,24 +408,53 @@ fn a_memo_goes_on_a_paragraph_of_a_markdown_file_and_follows_it() {
     let mut h = harness(Session::new());
     h.state_mut().run("file.open", json!({"path": path})).unwrap();
     h.run_steps(4);
-    // View mode: a right click on the paragraph, Add Memo.
+    // View mode: a right click on the paragraph, Add Memo. A window of its own opens, the memo
+    // panel doesn't: a box to write in, Save and Cancel, nothing else.
     h.get_by_label("Second paragraph.").click_secondary();
     h.run_steps(3);
     h.get_by_label("Add Memo").click();
     h.run_steps(3);
-    assert!(h.state().session.comments_pane, "the memo panel opens");
+    assert!(!h.state().session.comments_pane, "the memo panel stays shut");
+    assert!(h.query_by_label("New Memo").is_some(), "the memo window opens");
+    assert_eq!(h.query_all_by_label_contains("Second paragraph.").count(), 1, "the paragraph isn't quoted in it");
+    assert!(h.query_by_label("Delete").is_none() && h.query_by_label("Cancel").is_some());
     h.get_by_role_and_label(Role::MultilineTextInput, "Memo").type_text("Check the totals");
     h.run_steps(2);
     h.get_by_label("Save").click();
     h.run_steps(3);
+    assert!(h.query_by_label("New Memo").is_none(), "Save closes it");
     let memos = h.state().ui.memos.clone();
     assert_eq!(memos.len(), 1);
     assert_eq!(
         (memos[0].path.as_str(), memos[0].line, memos[0].quote.as_str(), memos[0].text.as_str()),
         (path.as_str(), 4, "Second paragraph.", "Check the totals")
     );
-    assert!(h.query_by_label("Check the totals").is_some(), "the panel lists it");
-    assert!(h.query_by_role_and_label(Role::Button, "Memo").is_some(), "and the paragraph is marked");
+    assert!(!h.state().session.comments_pane);
+    // The paragraph is marked; the pointer on the mark shows the memo above it, clear of the line.
+    let mark = h.get_by_role_and_label(Role::Button, "Memo").rect();
+    assert!(h.query_by_label("Check the totals").is_none());
+    h.input_mut().events.push(egui::Event::PointerMoved(mark.center()));
+    h.run_steps(3);
+    let shown = h.get_by_label("Check the totals").rect();
+    assert!(shown.bottom() < mark.center().y, "above the pointer: {shown:?} over {mark:?}");
+    // A click on it opens it to change.
+    h.get_by_role_and_label(Role::Button, "Memo").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Edit Memo").is_some());
+    h.get_by_role_and_label(Role::MultilineTextInput, "Memo").type_text(" twice");
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.memos[0].text, "Check the totals twice");
+    assert!(h.query_by_label("Edit Memo").is_none());
+    // Cancel (and Esc) leave it as it was.
+    h.get_by_role_and_label(Role::Button, "Memo").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::MultilineTextInput, "Memo").type_text(" not kept");
+    h.run_steps(2);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.query_by_label("Edit Memo").is_none() && h.state().memos.draft.is_none());
+    assert_eq!(h.state().ui.memos[0].text, "Check the totals twice");
     // Ctrl+Enter keeps one too.
     h.get_by_label("First paragraph.").click_secondary();
     h.run_steps(3);
@@ -443,13 +472,17 @@ fn a_memo_goes_on_a_paragraph_of_a_markdown_file_and_follows_it() {
     h.run_steps(4);
     assert_eq!(h.state().ui.memos[0].line, 6);
     assert!(!std::fs::read_to_string(&path).unwrap().contains("Check the totals"));
-    // Delete asks once more.
+    // Its window's Delete asks once more.
+    h.get_by_role_and_label(Role::Button, "Memo").click();
+    h.run_steps(3);
     h.get_by_label("Delete").click();
     h.run_steps(2);
     assert_eq!(h.state().ui.memos.len(), 1);
+    assert!(h.query_by_label("Delete this memo?").is_some());
     h.get_by_label("Delete").click();
     h.run_steps(2);
     assert!(h.state().ui.memos.is_empty());
+    assert!(h.query_by_label("Edit Memo").is_none());
     let _ = std::fs::remove_file(&path);
 }
 

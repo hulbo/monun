@@ -141,6 +141,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "folderSettings" => 820.0,
         "findFile" => 620.0,
         "update" => 480.0,
+        "memo" => 440.0,
         _ => 380.0,
     };
     // In the middle of the window each time it opens (egui would bring it back where it was last,
@@ -355,6 +356,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "findFile" => crate::find_file::dialog(app, ui, &mut d, &mut open),
                 "update" => crate::update::dialog(app, ui, &mut open),
                 "linkFile" => crate::memos::link_dialog(app, ui, &mut d, &mut open),
+                "memo" => crate::memos::dialog(app, ui, &mut d, &mut open),
                 "saveChanges" => {
                     // The window title asks the question; the window bar names the workbook.
                     let quitting = d.values.get("quit").and_then(Json::as_bool) == Some(true);
@@ -418,6 +420,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     }
     if ctx.input(|i| i.key_pressed(Key::Escape)) || !win_open {
         open = false;
+    }
+    // The memo window closed (Esc, its close button): what was being written goes.
+    if !open && d.name == "memo" {
+        app.memos.draft = None;
     }
     if confirm && d.name == "insertPicture" && d.picture_target != app.view_key() {
         app.message = Some((d.title.clone(), "Return to the original worksheet to insert this picture, or cancel and choose another cell.".into()));

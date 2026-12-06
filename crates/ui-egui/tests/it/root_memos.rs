@@ -130,6 +130,7 @@ fn memos_on_the_roots_files_are_kept_in_it_and_show_on_another_pc() {
     assert!(text.contains("\"a/x.md\"") && text.contains("Check the totals"), "relative to the root, with /: {text}");
     let escaped = serde_json::to_string(&path(&root)).unwrap();
     assert!(!text.contains(escaped.trim_matches('"')), "no path of this PC in it: {text}");
+    run(&mut h, "review.showComments", json!({"on": true}));
     assert!(h.query_by_label("Check the totals").is_some(), "the panel lists it");
     assert!(h.query_by_role_and_label(Role::Button, "Memo").is_some(), "and the paragraph is marked");
     // It is no project, here or for a 모눈 from before (its folder is none's).
@@ -221,6 +222,7 @@ fn a_change_made_outside_is_taken_and_the_same_memos_are_left_as_they_are() {
     run(&mut h, "project.root", json!({"path": path(&root)}));
     run(&mut h, "file.open", json!({"path": path(&root.join("a").join("x.md"))}));
     add_memo(&mut h, "Second paragraph.", "Mine");
+    run(&mut h, "review.showComments", json!({"on": true}));
     // A git pull: a memo made on another PC, the file laid out otherwise.
     let mut file: Json = serde_json::from_str(&memo_file(&root)).unwrap();
     let theirs = json!({"id": 40, "line": 2, "quote": "First paragraph.", "text": "Theirs", "created": "2026-11-02 10:00"});

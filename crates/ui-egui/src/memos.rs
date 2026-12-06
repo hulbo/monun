@@ -1,6 +1,7 @@
 //! Memos on Markdown files: a note on a paragraph, made with a right click on it in the rendered
-//! document (View, or Side by Side's right half), listed in the memo panel and marked beside the
-//! paragraph. The memo panel shows the file in front's memos (a workbook's: its sheet's comments),
+//! document (View, or Side by Side's right half) and written in a window of its own ([`dialog`]),
+//! marked beside the paragraph and listed in the memo panel. The mark shows its memos above the
+//! pointer, and a click on it opens them in that window to change. The memo panel shows the file in front's memos (a workbook's: its sheet's comments),
 //! then those of the group's other files, each file's under its name; a click on one goes there.
 //! They are 모눈's own, kept by the file's path, not in the .md: a work document stays as it is.
 //! A file under the working root folder keeps its memos in the root ([`root_file`]), so they go to
@@ -38,7 +39,7 @@ pub struct DocMemo {
     pub link: String,
 }
 
-/// The memo being written (`id` none) or changed in the panel.
+/// The memo being written (`id` none) or changed in its window ([`dialog`]).
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub id: Option<u64>,
@@ -170,30 +171,27 @@ fn delete(app: &mut SheetApp, id: u64, path: &str) {
     }
 }
 
-/// Starts a memo on line `line` of the file in front (Add Memo on a paragraph): the memo panel
-/// opens with a box to write it in.
+/// Starts a memo on line `line` of the file in front (Add Memo on a paragraph): a window opens with
+/// a box to write it in, Save and Cancel.
 pub(crate) fn start(app: &mut SheetApp, line: usize) {
     let Ok(path) = memo_file(app) else { return };
     // A memo half written is kept, not dropped.
     if app.memos.draft.as_ref().is_some_and(|d| !d.text.trim().is_empty()) {
         save_draft(app);
-        // One that couldn't be saved stays in its box (a message says why).
+        // One that couldn't be saved stays in its window (a message says why).
         if app.memos.draft.is_some() {
-            show_panel(app);
             return;
         }
     }
     let quote = quote_of(&live_text(app), line);
-    app.memos.draft = Some(Draft { id: None, path, line, quote, text: String::new(), focus: true });
-    show_panel(app);
+    write(app, Draft { id: None, path, line, quote, text: String::new(), focus: true });
 }
 
-/// Opens the memo panel (in place of any other pane; the group panel shows again when it closes).
-fn show_panel(app: &mut SheetApp) {
-    app.grid.pane = None;
-    if !app.session.comments_pane {
-        app.run_or_alert("review.showComments", json!({"on": true}));
-    }
+/// Opens the memo window on `draft`: New Memo, or Edit Memo for a memo kept.
+fn write(app: &mut SheetApp, draft: Draft) {
+    let edit = draft.id.is_some();
+    app.memos.draft = Some(draft);
+    app.open_dialog("memo", json!({"edit": edit}));
 }
 
 /// The memos of `path` and where each paragraph is in `text` now (`None`: gone), lost ones first,
@@ -220,8 +218,6 @@ enum Act {
     Open(String),
     Edit(DocMemo),
     Delete(u64, String),
-    Save,
-    Cancel,
 }
 
 /// The memo panel: the file in front's memos (a workbook's: its sheet's comments), then the group's
@@ -418,17 +414,10 @@ fn this_document(app: &mut SheetApp, ui: &mut Ui) {
     );
     ui.add_space(6.0);
     let mut act = None;
-    if app.memos.draft.as_ref().is_some_and(|d| d.id.is_none() && d.path == path) {
-        draft_card(app, ui, &t, &mut act);
-    }
-    if memos.is_empty() && app.memos.draft.is_none() {
+    if memos.is_empty() {
         ui.label(egui::RichText::new(lang.tr("No memos in this document yet.")).italics());
     }
     for (m, at) in &memos {
-        if app.memos.draft.as_ref().is_some_and(|d| d.id == Some(m.id)) {
-            draft_card(app, ui, &t, &mut act);
-            continue;
-        }
         memo_card(app, ui, &t, m, *at, &mut act);
     }
     match act {
@@ -438,14 +427,13 @@ fn this_document(app: &mut SheetApp, ui: &mut Ui) {
         }
         Some(Act::Open(to)) => open_link(app, &to),
         Some(Act::Edit(m)) => {
-            app.memos.draft = Some(Draft { id: Some(m.id), path: m.path, line: m.line, quote: m.quote, text: m.text, focus: true });
+            app.memos.picked = Some(m.id);
+            write(app, Draft { id: Some(m.id), path: m.path, line: m.line, quote: m.quote, text: m.text, focus: true });
         }
         Some(Act::Delete(id, path)) => {
             app.memos.deleting = None;
             delete(app, id, &path);
         }
-        Some(Act::Save) => save_draft(app),
-        Some(Act::Cancel) => app.memos.draft = None,
         None => {}
     }
 }
@@ -598,44 +586,82 @@ fn memo_card(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, m: &DocMemo, at: Optio
     }
 }
 
-/// The box a memo is written or changed in: Save (Ctrl+Enter) and Cancel (Esc).
-fn draft_card(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, act: &mut Option<Act>) {
+/// The memo window (New Memo, Edit Memo): a box to write the memo in, Save (Ctrl+Enter) and Cancel
+/// (Esc), nothing else; a memo being changed can also be deleted, after a second click. It shows
+/// the memo being written ([`State::draft`]) and closes when there is none.
+pub(crate) fn dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut crate::dialogs::Dialog, open: &mut bool) {
+    use crate::widgets::{DialogButton, dialog_buttons};
     let lang = app.ui.language;
-    let Some(d) = app.memos.draft.as_mut() else { return };
-    card(ui, t, true, |ui| {
-        quote_line(ui, t, lang, &d.quote, false);
-        ui.add_space(2.0);
-        let id = egui::Id::unique("monun.memo_draft");
-        // Taken before the box sees them (it would break the line, or let go of the keyboard).
-        let (save_keys, cancel_keys) = if ui.memory(|m| m.has_focus(id)) {
-            ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
-        } else {
-            (false, false)
-        };
-        let field = ui.add(
-            egui::TextEdit::multiline(&mut d.text)
-                .id(id)
-                .char_limit(TEXT_MAX)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text(lang.tr("Write a memo"))
-                .font(theme::ui_font(13.0)),
-        );
-        let field = field.accessible_name(lang.tr("Memo"));
-        if std::mem::take(&mut d.focus) {
-            field.request_focus();
+    let t = Tokens::get(ui.ctx());
+    let Some(draft) = app.memos.draft.as_mut() else {
+        *open = false;
+        return;
+    };
+    let id = egui::Id::unique("monun.memo_text");
+    // Taken before the box sees it (it would break the line).
+    let save_keys = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+    ui.add_space(4.0);
+    let field = ui.add(
+        egui::TextEdit::multiline(&mut draft.text)
+            .id(id)
+            .char_limit(TEXT_MAX)
+            .desired_rows(6)
+            .desired_width(f32::INFINITY)
+            .hint_text(lang.tr("Write a memo"))
+            .font(theme::ui_font(13.5)),
+    );
+    let field = field.accessible_name(lang.tr("Memo"));
+    if std::mem::take(&mut draft.focus) {
+        field.request_focus();
+    }
+    let can_save = !draft.text.trim().is_empty();
+    let kept = draft.id.map(|id| (id, draft.path.clone()));
+    ui.add_space(10.0);
+    if d.values.get("deleting").and_then(serde_json::Value::as_bool) == Some(true) {
+        ui.label(egui::RichText::new(lang.tr("Delete this memo?")).color(t.danger));
+        ui.add_space(6.0);
+        match dialog_buttons(ui, &[DialogButton::discard("Delete"), DialogButton::neutral("Cancel")]) {
+            Some(0) => {
+                app.memos.draft = None;
+                if let Some((id, path)) = kept {
+                    delete(app, id, &path);
+                }
+                *open = false;
+            }
+            Some(_) => {
+                d.values.remove("deleting");
+            }
+            None => {}
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let can_save = !d.text.trim().is_empty();
-            if ui.add_enabled(can_save, egui::Button::new(lang.tr("Save"))).on_hover_text("Ctrl+Enter").clicked() || (save_keys && can_save) {
-                *act = Some(Act::Save);
+        return;
+    }
+    let save = DialogButton::confirm("Save").enabled(can_save);
+    let clicked = if kept.is_some() {
+        match dialog_buttons(ui, &[save, DialogButton::discard("Delete"), DialogButton::neutral("Cancel")]) {
+            Some(1) => {
+                d.values.insert("deleting".into(), json!(true));
+                return;
             }
-            if ui.button(lang.tr("Cancel")).clicked() || cancel_keys {
-                *act = Some(Act::Cancel);
-            }
-        });
-    });
+            other => other,
+        }
+    } else {
+        dialog_buttons(ui, &[save, DialogButton::neutral("Cancel")])
+    };
+    match clicked {
+        Some(0) => {}
+        Some(_) => {
+            app.memos.draft = None;
+            *open = false;
+            return;
+        }
+        None if save_keys && can_save => {}
+        None => return,
+    }
+    save_draft(app);
+    // One that couldn't be saved stays (a message says why).
+    if app.memos.draft.is_none() {
+        *open = false;
+    }
 }
 
 /// The marks of the memos on the rendered document's paragraphs in view: a bar beside each and a
@@ -667,13 +693,57 @@ pub(crate) fn draw_marks(ui: &mut Ui, lines: &[(usize, Rect)], marks: &[(u64, us
         if here.len() > 1 {
             ui.painter().text(icon.right_bottom(), Align2::CENTER_CENTER, here.len().to_string(), theme::ui_bold(9.0), ink);
         }
-        let tip: Vec<&str> = here.iter().map(|(_, _, text)| text.as_str()).collect();
+        let texts: Vec<&str> = here.iter().map(|(_, _, text)| text.as_str()).collect();
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Memo"));
-        if resp.on_hover_text(tip.join("\n\n")).clicked() {
+        if let Some(at) = resp.hover_pos() {
+            preview(ui.ctx(), &t, ui.scope_id().with(("monun.memo_preview", line)), &texts, at);
+        }
+        if resp.clicked() {
             clicked = Some(*id);
         }
     }
     clicked
+}
+
+/// The longest preview of a memo, in lines; the window shows the rest.
+const PREVIEW_ROWS: usize = 12;
+
+/// A memo mark's preview while the pointer is on it: its memos on a note above the pointer (the
+/// line it marks stays in sight), in the marks' amber, and that a click opens them to change.
+fn preview(ctx: &egui::Context, t: &Tokens, id: egui::Id, texts: &[&str], at: egui::Pos2) {
+    let lang = crate::i18n::current(ctx);
+    let fill = if t.dark { egui::Color32::from_rgb(0x3A, 0x2C, 0x0C) } else { egui::Color32::from_rgb(0xFF, 0xF7, 0xDC) };
+    egui::Area::new(id).order(egui::Order::Tooltip).interactable(false).pivot(Align2::LEFT_BOTTOM).fixed_pos(at + vec2(-12.0, -14.0)).show(
+        ctx,
+        |ui| {
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.5, MARK))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .shadow(ui.style().visuals.popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.horizontal(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        icons::paint(ui.painter(), icon, Icon::Comment, MARK);
+                        let head = if texts.len() > 1 { format!("{} {}", lang.tr("Memo"), texts.len()) } else { lang.tr("Memo").to_string() };
+                        ui.label(egui::RichText::new(head).font(theme::ui_bold(12.0)).color(MARK));
+                    });
+                    ui.add_space(2.0);
+                    for (i, text) in texts.iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        let mut job = egui::text::LayoutJob::simple((*text).to_string(), theme::ui_font(14.0), t.text, 360.0);
+                        job.wrap.max_rows = PREVIEW_ROWS;
+                        ui.add(egui::Label::new(job).selectable(false));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(lang.tr("Click to change it.")).font(theme::ui_font(11.0)).color(t.text_dim));
+                });
+        },
+    );
 }
 
 /// The memo marks' colour: an amber that reads on light and dark pages.
@@ -942,10 +1012,12 @@ pub(crate) fn link_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut crate::dialog
     keep_new(app, (path, line, text(d, "quote")), String::new(), target.trim().to_string());
 }
 
-/// A mark clicked: the memo panel opens with the memo picked.
+/// A mark clicked (or tapped): its memo opens in the memo window to read and change.
 pub(crate) fn pick(app: &mut SheetApp, id: u64) {
+    let Ok(path) = memo_file(app) else { return };
+    let Some(m) = all(app).find(|m| m.id == id && same_path(&m.path, &path)).cloned() else { return };
     app.memos.picked = Some(id);
-    show_panel(app);
+    write(app, Draft { id: Some(m.id), path: m.path, line: m.line, quote: m.quote, text: m.text, focus: true });
 }
 
 #[cfg(test)]

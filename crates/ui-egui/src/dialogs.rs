@@ -1031,6 +1031,8 @@ impl Dialog {
             "findFile" => Dialog::custom("findFile", "Find File", json!({"find": ""})),
             "update" => Dialog::custom("update", "Update", json!({})),
             "linkFile" => Dialog::custom("linkFile", "Link to File", json!({"path": p("path"), "line": p("line"), "quote": p("quote"), "find": ""})),
+            // What it writes is the memo being written (`memos::State::draft`).
+            "memo" => Dialog::custom("memo", if p("edit").as_bool() == Some(true) { "Edit Memo" } else { "New Memo" }, json!({})),
             "renameProject" => Dialog::custom("renameProject", "Rename Project", json!({"name": p("name"), "was": p("name")})),
             "deleteProject" => Dialog::custom("deleteProject", "Delete Project", json!({"name": p("name")})),
             "start" => Dialog::custom("start", "Monun", json!({})),
