@@ -69,11 +69,34 @@ pub(crate) fn input(app: &mut SheetApp, ctx: &egui::Context) {
         }
     }
     for back in steps {
-        if back && crate::github::back_to_files(app) {
+        // Back closes what shows over the files first: what holds it ([`hold_back`]: a
+        // diagram's window drawn in the app's own, on a phone), a GitHub dialog, the
+        // repository's list.
+        if back && (held(ctx) || crate::github::back_to_files(app)) {
             continue;
         }
         step(app, back);
     }
+}
+
+/// Where [`hold_back`] notes the frame it was last called in.
+fn back_held_id() -> egui::Id {
+    egui::Id::unique("monun.file_history.back_held")
+}
+
+/// Something shown over the files that Back closes, drawn by the app itself (a diagram's window
+/// on a phone, which has no windows of the system's), says so each frame it shows: Back is then
+/// left to it, and goes back no file.
+#[cfg_attr(not(feature = "diagrams"), allow(dead_code))]
+pub(crate) fn hold_back(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(back_held_id(), frame));
+}
+
+/// Whether something holds Back ([`hold_back`]), as of the frame before.
+fn held(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(back_held_id())).is_some_and(|f| f + 1 >= frame)
 }
 
 /// Brings the file before (`back`) or after the one in front to the front; whether there was one.

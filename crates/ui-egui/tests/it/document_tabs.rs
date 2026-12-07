@@ -131,6 +131,38 @@ fn mermaid_blocks_show_as_diagrams_and_errors_as_messages() {
 
 #[cfg(feature = "diagrams")]
 #[test]
+fn a_diagram_window_drawn_in_the_apps_own_closes_from_its_tool_bar_and_by_back() {
+    // As on a phone: no windows of the system's, the diagram's window drawn in the app's own,
+    // without a close button of the system's.
+    let mut h = with_document(
+        "```mermaid
+flowchart TD
+  A[start] --> B[end]
+```
+",
+    );
+    assert!(h.ctx.embed_viewports(), "the harness draws other windows in its own, as a phone does");
+    assert!(wait_for(&mut h, "Diagram"));
+    let open = |h: &mut Harness| {
+        h.get_by_label("Open in its own window").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Fit to Window").is_some(), "the diagram's window opened");
+    };
+    open(&mut h);
+    h.get_by_label("Close").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Fit to Window").is_none(), "closed from its tool bar");
+    // Back closes it too.
+    open(&mut h);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key { key: Key::BrowserBack, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Fit to Window").is_none(), "closed by back");
+}
+
+#[cfg(feature = "diagrams")]
+#[test]
 fn a_right_click_on_a_diagram_saves_it_as_a_picture() {
     use egui_kittest::kittest::NodeT as _;
     use std::sync::{Arc, Mutex};

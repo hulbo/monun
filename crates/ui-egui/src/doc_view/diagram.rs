@@ -303,7 +303,9 @@ impl Cache {
 /// maximized as any other), the whole diagram fitted in it at first. Ctrl+wheel, the − and +
 /// buttons and Ctrl+−, Ctrl++ zoom; a drag moves it about; a double-click or Ctrl+0 fits it again.
 /// With `save`, a right click offers Save as Picture: then it returns the diagram's text to save.
-/// Esc or the window's close button closes it.
+/// Esc or the window's close button closes it. Where there are no windows of the system's (a
+/// phone) it is drawn in the app's own window, without one: its tool bar has a close button then,
+/// and Back closes it too.
 #[cfg(not(feature = "diagrams"))]
 pub fn zoom_window(
     _ctx: &egui::Context,
@@ -338,7 +340,10 @@ pub fn zoom_window(
     }
     let id = egui::ViewportId::from_hash_of("monun.diagram_window");
     let mut wanted = false;
-    let close = ctx.show_viewport_immediate(id, builder, |ui, _class| window_ui(ui, cache, lang, save.then_some(&mut wanted)));
+    let close = ctx.show_viewport_immediate(id, builder, |ui, class| {
+        let embedded = class == egui::ViewportClass::EmbeddedWindow;
+        window_ui(ui, cache, lang, save.then_some(&mut wanted), embedded)
+    });
     let source = cache.zoomed.as_ref().filter(|_| wanted).map(|z| z.text.clone());
     if close {
         cache.zoomed = None;
@@ -367,14 +372,20 @@ enum ZoomTo {
 }
 
 /// The diagram window's content. Returns whether it is to close. With `save`, a right click
-/// offers Save as Picture, which sets it.
+/// offers Save as Picture, which sets it. `embedded`: drawn in the app's own window, which has no
+/// close button of the system's for it (a phone's): the tool bar has one, and Back closes it.
 #[cfg(feature = "diagrams")]
-fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language, save: Option<&mut bool>) -> bool {
+fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language, save: Option<&mut bool>, embedded: bool) -> bool {
     use egui::{Key as K, Modifiers, Sense, pos2, vec2};
     let ctx = ui.ctx().clone();
     cache.receive(&ctx);
     let t = Tokens::get(&ctx);
-    if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(K::Escape)) {
+    if embedded {
+        // Back is this window's while it shows, not a step to the file before.
+        crate::file_history::hold_back(&ctx);
+    }
+    let back = embedded && ctx.input(|i| i.key_pressed(K::BrowserBack));
+    if back || ctx.input(|i| i.viewport().close_requested() || i.key_pressed(K::Escape)) {
         return true;
     }
     let Some(z) = cache.zoomed.as_ref() else { return true };
@@ -392,8 +403,19 @@ fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language, save: Option<&mut b
     let zoom = z.zoom.unwrap_or(fit);
     let fitting = z.zoom.is_none();
     let mut to = None;
-    let mut bar_ui =
-        ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Drawn in the app's own window, it closes from its tool bar's right end.
+    let mut tools = bar.shrink2(vec2(10.0, 4.0));
+    if embedded {
+        let at = egui::Rect::from_min_max(pos2(tools.right() - 32.0, tools.top()), tools.right_bottom());
+        tools.max.x = at.left() - 6.0;
+        let close = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+            crate::widgets::icon_button(ui, crate::icons::Icon::Close, t.text_dim, "Close", vec2(32.0, at.height()))
+        });
+        if close.inner.clicked() {
+            return true;
+        }
+    }
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(tools).layout(egui::Layout::left_to_right(egui::Align::Center)));
     if bar_ui.button("−").on_hover_text(format!("{} (Ctrl+−)", lang.tr("Zoom Out"))).clicked() {
         to = Some(ZoomTo::By(1.0 / ZOOM_STEP));
     }
@@ -521,6 +543,11 @@ fn window_ui(ui: &mut Ui, cache: &mut Cache, lang: Language, save: Option<&mut b
             z.zoom = None;
             z.scroll = Some(vec2(0.0, 0.0));
         }
+    }
+    // Drawn in the app's own window, the window is as large as the tool bar and the canvas drawn
+    // in it, not the tool bar alone.
+    if embedded {
+        ui.advance_cursor_after_rect(page);
     }
     false
 }

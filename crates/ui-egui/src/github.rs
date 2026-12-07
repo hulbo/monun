@@ -86,12 +86,15 @@ impl Settings {
 }
 
 /// A file or folder of the repository.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// From the repository's top, `/` between folders.
     pub path: String,
     pub dir: bool,
     pub size: u64,
+    /// A file's blob name as GitHub has it now ([`blob_sha`]): set against a copy's
+    /// [`Origin::sha`], it says whether the file changed on GitHub since.
+    pub sha: String,
 }
 
 impl Entry {
@@ -113,11 +116,27 @@ pub struct Origin {
     pub path: String,
     /// Its blob's name ([`blob_sha`]).
     pub sha: String,
+    /// When it was last downloaded, and last uploaded (seconds since 1970; 0: never).
+    pub fetched: u64,
+    pub pushed: u64,
 }
 
 impl Origin {
     fn new(place: &Settings, path: &str, sha: String) -> Origin {
-        Origin { owner: place.owner.trim().into(), repo: place.repo.trim().into(), branch: place.branch().into(), path: path.into(), sha }
+        Origin {
+            owner: place.owner.trim().into(),
+            repo: place.repo.trim().into(),
+            branch: place.branch().into(),
+            path: path.into(),
+            sha,
+            fetched: now(),
+            pushed: 0,
+        }
+    }
+
+    /// Whether it is a file of the repository and branch `s` names.
+    fn of(&self, s: &Settings) -> bool {
+        self.owner == s.owner.trim() && self.repo == s.repo.trim() && self.branch == s.branch()
     }
 
     /// Its repository and branch, as settings without a token (the settings' own is sent).
@@ -129,6 +148,26 @@ impl Origin {
     pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
+}
+
+/// The time now, in seconds since 1970 (0 where there is no clock).
+fn now() -> u64 {
+    (crate::now_ms() / 1000.0).max(0.0) as u64
+}
+
+/// How long ago `then` was, as a person says it (`now` the time now; both in seconds since
+/// 1970); `None` for never (0).
+pub fn ago(lang: crate::i18n::Language, then: u64, now: u64) -> Option<String> {
+    if then == 0 {
+        return None;
+    }
+    let secs = now.saturating_sub(then);
+    Some(match secs {
+        0..60 => lang.tr("just now").to_owned(),
+        60..3600 => lang.tr("{n} min ago").replace("{n}", &(secs / 60).to_string()),
+        3600..86_400 => lang.tr("{n} h ago").replace("{n}", &(secs / 3600).to_string()),
+        _ => lang.tr("{n} d ago").replace("{n}", &(secs / 86_400).to_string()),
+    })
 }
 
 /// Git's name for a file holding `bytes`, as GitHub's API gives it: the SHA-1 of its blob.
@@ -178,6 +217,46 @@ struct Upload {
     /// The commit's message, as typed.
     message: String,
     step: Step,
+}
+
+/// The GitHub window of the copy in front ([`sync_dialog`]): how it stands against GitHub, and
+/// Download Again and Upload.
+struct Panel {
+    /// The copy's path on the device.
+    copy: String,
+    step: PanelStep,
+}
+
+/// How a copy's file stands on GitHub, as the listing last read says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remote {
+    /// Not known: not listed yet, or another repository's.
+    Unknown,
+    /// As it was downloaded or uploaded.
+    Same,
+    /// Changed on GitHub since.
+    Newer,
+    /// No longer in the repository.
+    Gone,
+}
+
+/// Where the GitHub window is.
+enum PanelStep {
+    /// How the copy stands, and what may be done.
+    Status,
+    /// Download Again, over changes made here that weren't uploaded: asked first.
+    Replace,
+    /// The file is on its way.
+    Fetching,
+    Failed(Fail),
+}
+
+/// Whether a copy's file differs from the blob it came from, as last worked out, and the file's
+/// size and time then: worked out again only when they change.
+struct Local {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    changed: bool,
 }
 
 /// Where an upload is.
@@ -231,6 +310,13 @@ pub struct State {
     /// the file again is asked first.
     held: Option<String>,
     upload: Option<Upload>,
+    sync: Option<Panel>,
+    /// When the listing was last read (seconds since 1970; 0: not yet), and why the last read
+    /// failed, if it did.
+    listed: u64,
+    list_failed: Option<Fail>,
+    /// Whether each copy's file differs from the blob it came from ([`State::changed_here`]).
+    local: std::collections::HashMap<String, Local>,
 }
 
 impl State {
@@ -260,6 +346,10 @@ impl State {
             error: None,
             held: None,
             upload: None,
+            sync: None,
+            listed: 0,
+            list_failed: None,
+            local: std::collections::HashMap::new(),
         }
     }
 
@@ -276,6 +366,67 @@ impl State {
     /// Whether Upload to GitHub's dialog shows.
     pub fn uploading(&self) -> bool {
         self.upload.is_some()
+    }
+
+    /// Whether the GitHub window shows.
+    pub fn syncing(&self) -> bool {
+        self.sync.is_some()
+    }
+
+    /// Keeps `origin` as where the copy at `copy` came from.
+    fn set_origin(&mut self, copy: String, origin: Origin) {
+        self.local.remove(&copy);
+        self.origins.insert(copy, origin);
+        self.keep_origins();
+    }
+
+    /// How the file the copy `origin` came from stands on GitHub, as the listing last read says.
+    fn remote(&self, origin: &Origin) -> Remote {
+        let Some(tree) = self.tree.as_ref().filter(|_| origin.of(&self.settings)) else { return Remote::Unknown };
+        match tree.iter().find(|e| !e.dir && e.path == origin.path) {
+            Some(e) if e.sha.is_empty() => Remote::Unknown,
+            Some(e) if e.sha == origin.sha => Remote::Same,
+            Some(_) => Remote::Newer,
+            None if self.truncated => Remote::Unknown,
+            None => Remote::Gone,
+        }
+    }
+
+    /// Whether the file of the copy at `copy` differs from the blob it came from: worked out
+    /// again only when the file's size or time changes.
+    fn file_changed(&mut self, copy: &str) -> bool {
+        let Some(origin) = self.origins.get(copy) else { return false };
+        let meta = std::fs::metadata(copy).ok();
+        let (len, modified) = (meta.as_ref().map_or(0, |m| m.len()), meta.as_ref().and_then(|m| m.modified().ok()));
+        if let Some(l) = self.local.get(copy)
+            && l.len == len
+            && l.modified == modified
+        {
+            return l.changed;
+        }
+        let changed = std::fs::read(copy).is_ok_and(|bytes| blob_sha(&bytes) != origin.sha);
+        self.local.insert(copy.to_string(), Local { len, modified, changed });
+        changed
+    }
+
+    /// The listing's entry of the file `path` gets the blob `sha` and `size` (one just downloaded
+    /// or uploaded), when it is of the repository the listing is.
+    fn listed_as(&mut self, origin: &Origin, sha: &str, size: u64) {
+        if !origin.of(&self.settings) {
+            return;
+        }
+        if let Some(e) = self.tree.as_mut().and_then(|t| t.iter_mut().find(|e| !e.dir && e.path == origin.path)) {
+            e.sha = sha.to_string();
+            e.size = size;
+        }
+    }
+
+    /// Reads the listing again, to see whether files changed on GitHub: unless something is on
+    /// its way, or it was read less than `fresh` seconds ago.
+    fn check(&mut self, ctx: &egui::Context, fresh: u64) {
+        if self.job.is_none() && self.settings.ready() && now().saturating_sub(self.listed) >= fresh {
+            self.list(ctx);
+        }
     }
 
     /// Reads the repository's list of files again, on a thread.
@@ -388,7 +539,8 @@ pub fn parse_tree(body: &[u8]) -> Result<(Vec<Entry>, bool), Fail> {
                 // A submodule is another repository.
                 _ => return None,
             };
-            Some(Entry { path, dir, size: t.get("size").and_then(Json::as_u64).unwrap_or(0) })
+            let sha = if dir { String::new() } else { t.get("sha").and_then(Json::as_str).unwrap_or_default().to_string() };
+            Some(Entry { path, dir, size: t.get("size").and_then(Json::as_u64).unwrap_or(0), sha })
         })
         .collect();
     Ok((entries, j.get("truncated").and_then(Json::as_bool).unwrap_or(false)))
@@ -584,6 +736,9 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
             Err(e) => st.error = Some(e),
         }
     }
+    // A download that fails is said on the list while it shows, else over the files.
+    let page_shown = app.github.as_ref().is_some_and(|g| g.browsing) || app.session.active().is_none();
+    let lang = app.ui.language;
     let Some(st) = app.github.as_mut() else { return };
     let done = match &st.job {
         Some(Job::Tree(s)) => taken(s).map(Done::Tree),
@@ -597,8 +752,10 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
         return;
     };
     st.job = None;
-    // Downloading again after an upload refused ends the upload's dialog.
+    // Downloading again after an upload refused ends the upload's dialog; one the GitHub window
+    // asked for, that window.
     let again = st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Fetching));
+    let pulled = st.sync.as_ref().is_some_and(|s| matches!(s.step, PanelStep::Fetching));
     match done {
         Done::Tree(Ok((tree, cut))) => {
             // The folder shown stays, if it still is one.
@@ -608,23 +765,70 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
             let projects = project_files(&tree);
             st.tree = Some(tree);
             st.truncated = cut;
+            st.listed = now();
+            st.list_failed = None;
             if projects.is_empty() {
                 take_projects(app, &[]);
             } else {
                 st.fetch_projects(projects, ctx);
             }
         }
+        Done::Tree(Err(e)) => {
+            st.list_failed = Some(e.clone());
+            st.error = Some(e);
+        }
         Done::File(_, _, Err(e)) if again => {
             if let Some(up) = st.upload.as_mut() {
                 up.step = Step::Failed(e);
             }
         }
-        Done::Tree(Err(e)) | Done::File(_, _, Err(e)) => st.error = Some(e),
+        Done::File(_, _, Err(e)) if pulled => {
+            if let Some(panel) = st.sync.as_mut() {
+                panel.step = PanelStep::Failed(e);
+            }
+        }
+        Done::File(_, _, Err(e)) if page_shown => st.error = Some(e),
+        Done::File(_, _, Err(e)) => app.message = Some(("GitHub".into(), e.text(lang))),
         Done::File(place, path, Ok(bytes)) => {
             if again {
                 st.upload = None;
             }
-            open_copy(app, &place, &path, &bytes);
+            if pulled {
+                st.sync = None;
+            }
+            downloaded(app, &place, &path, &bytes);
+        }
+    }
+}
+
+/// The file `path` of the repository `place` came: its copy written and opened over an older one,
+/// and a toast says so. A copy already as GitHub has it (Download Again of a file that didn't
+/// change) is left open as it is.
+fn downloaded(app: &mut SheetApp, place: &Settings, path: &str, bytes: &[u8]) {
+    let Some(st) = app.github.as_ref() else { return };
+    let name = path.rsplit('/').next().unwrap_or(path).to_string();
+    let copy = copy_path(&st.cache, place, path).map(|c| c.to_string_lossy().into_owned());
+    let unsaved = |c: &str| app.session.documents().iter().any(|d| d.path.as_deref() == Some(c) && d.is_dirty());
+    let as_it_is = copy.as_deref().is_some_and(|c| {
+        app.session.documents().iter().any(|d| d.path.as_deref() == Some(c)) && !unsaved(c) && std::fs::read(c).is_ok_and(|b| b == bytes)
+    });
+    match copy {
+        Some(copy) if as_it_is => {
+            let sha = blob_sha(bytes);
+            if let Some(st) = app.github.as_mut() {
+                let mut origin = st.origins.get(&copy).cloned().unwrap_or_else(|| Origin::new(place, path, sha.clone()));
+                (origin.sha, origin.fetched) = (sha.clone(), now());
+                st.listed_as(&origin, &sha, bytes.len() as u64);
+                st.set_origin(copy.clone(), origin);
+            }
+            open_here(app, &copy);
+            app.toast = Some((app.ui.language.tr("{name} is as GitHub has it.").replace("{name}", &name), crate::now_ms()));
+        }
+        _ => {
+            open_copy(app, place, path, bytes);
+            if app.github.as_ref().is_some_and(|st| st.error.is_none()) {
+                app.toast = Some((app.ui.language.tr("Downloaded {name} from GitHub.").replace("{name}", &name), crate::now_ms()));
+            }
         }
     }
 }
@@ -729,18 +933,14 @@ fn poll_upload(app: &mut SheetApp, ctx: &egui::Context) {
     match result {
         Ok(sha) => {
             let (copy, mut origin) = (up.copy.clone(), up.origin.clone());
-            origin.sha = sha;
+            (origin.sha, origin.pushed) = (sha, now());
             st.upload = None;
-            // The list shows the file's new size.
-            let here = origin.owner == st.settings.owner.trim() && origin.repo == st.settings.repo.trim() && origin.branch == st.settings.branch();
-            if let (true, Some(tree), Ok(meta)) = (here, st.tree.as_mut(), std::fs::metadata(&copy))
-                && let Some(e) = tree.iter_mut().find(|e| e.path == origin.path)
-            {
-                e.size = meta.len();
-            }
-            st.origins.insert(copy, origin);
-            st.keep_origins();
-            app.toast = Some(("Uploaded to GitHub.".into(), crate::now_ms()));
+            // The list knows the file as it now is on GitHub: its blob and size.
+            let size = std::fs::metadata(&copy).map_or(0, |m| m.len());
+            st.listed_as(&origin, &origin.sha.clone(), size);
+            let name = origin.name().to_string();
+            st.set_origin(copy, origin);
+            app.toast = Some((app.ui.language.tr("Uploaded {name} to GitHub.").replace("{name}", &name), crate::now_ms()));
         }
         Err(e) if e.sentence == CONFLICT => up.step = Step::Conflict,
         Err(e) => up.step = Step::Failed(e),
@@ -784,8 +984,9 @@ fn open_copy(app: &mut SheetApp, place: &Settings, path: &str, bytes: &[u8]) {
         return;
     }
     let copy = copy.to_string_lossy().into_owned();
-    st.origins.insert(copy.clone(), Origin::new(place, path, blob_sha(bytes)));
-    st.keep_origins();
+    let origin = Origin::new(place, path, blob_sha(bytes));
+    st.listed_as(&origin, &origin.sha.clone(), bytes.len() as u64);
+    st.set_origin(copy.clone(), origin);
     let older: Vec<u64> = app.session.documents().iter().filter(|d| d.path.as_deref() == Some(copy.as_str())).map(|d| d.uid).collect();
     let windows: Vec<u64> = app.session.windows().iter().filter(|w| older.contains(&w.doc_uid)).map(|w| w.id).collect();
     for w in windows {
@@ -811,10 +1012,9 @@ fn open_here(app: &mut SheetApp, copy: &str) {
 
 /// Whether the copy at `copy` holds changes not uploaded: its document's, not saved, or its
 /// file's, not as GitHub had it.
-fn changed_here(app: &SheetApp, copy: &str) -> bool {
+fn changed_here(app: &mut SheetApp, copy: &str) -> bool {
     let unsaved = app.session.documents().iter().any(|d| d.path.as_deref() == Some(copy) && d.is_dirty());
-    let Some(origin) = app.github.as_ref().and_then(|st| st.origins.get(copy)) else { return unsaved };
-    unsaved || std::fs::read(copy).is_ok_and(|bytes| blob_sha(&bytes) != origin.sha)
+    unsaved || app.github.as_mut().is_some_and(|st| st.file_changed(copy))
 }
 
 /// A file of the list tapped: downloaded and opened, unless its copy holds changes not uploaded
@@ -852,6 +1052,229 @@ pub fn ask_upload(app: &mut SheetApp) {
     let Some(origin) = st.origins.get(&copy).cloned() else { return };
     let message = lang.tr("Update {name}").replace("{name}", origin.name());
     st.upload = Some(Upload { copy, origin, message, step: Step::Asking });
+}
+
+/// The file in front, when it is a copy of a repository's file: its path on the device.
+fn front_copy(app: &SheetApp) -> Option<String> {
+    let st = app.github.as_ref()?;
+    app.session.active().and_then(|d| d.path.clone()).filter(|p| st.origins.contains_key(p))
+}
+
+/// The title bar's GitHub button, while a copy of a repository's file is in front: how it stands
+/// at a glance (a spinner while a file is on its way to or from GitHub; a dot, in the warning
+/// colour when GitHub has a newer version, the accent's when this device has changes not
+/// uploaded) and, pressed, GitHub's window ([`sync_dialog`]). Whether it shows.
+pub(crate) fn bar_button(app: &mut SheetApp, ui: &mut Ui, size: egui::Vec2) -> bool {
+    let Some(copy) = front_copy(app) else { return false };
+    let changed = changed_here(app, &copy);
+    let lang = app.ui.language;
+    let Some(st) = app.github.as_mut() else { return false };
+    let Some(origin) = st.origins.get(&copy) else { return false };
+    let remote = st.remote(origin);
+    let moving = matches!(st.job, Some(Job::File(..))) || st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Sending(_)));
+    let t = Tokens::get(ui.ctx());
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "GitHub"));
+    if resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(r, 4.0, t.pressed);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, t.hover);
+    }
+    let at = egui::Rect::from_center_size(r.center(), vec2(16.0, 16.0));
+    if moving {
+        egui::Spinner::new().size(14.0).color(t.accent).paint_at(ui, at);
+    } else {
+        icons::paint(ui.painter(), at, Icon::Sync, t.text_dim);
+    }
+    let dot = match remote {
+        Remote::Newer | Remote::Gone => Some(t.warning),
+        _ if changed => Some(t.accent),
+        _ => None,
+    };
+    if let Some(color) = dot {
+        ui.painter().circle_filled(pos2(at.right() - 1.0, at.top() + 2.0), 3.5, color);
+    }
+    if resp.on_hover_text(lang.tr("GitHub: how this file stands, Download Again and Upload")).clicked() {
+        open_sync(app, copy, ui.ctx());
+    }
+    true
+}
+
+/// GitHub's window, for the copy at `copy`: the listing is read again to see whether the file
+/// changed on GitHub, unless it was a moment ago.
+fn open_sync(app: &mut SheetApp, copy: String, ctx: &egui::Context) {
+    let Some(st) = app.github.as_mut() else { return };
+    st.sync = Some(Panel { copy, step: PanelStep::Status });
+    st.check(ctx, 30);
+}
+
+/// Download Again, pressed in GitHub's window: the file downloaded over the copy, once a copy with
+/// changes not uploaded is `replace`d with consent.
+fn pull(app: &mut SheetApp, ctx: &egui::Context, replace: bool) {
+    let Some(copy) = app.github.as_ref().and_then(|st| st.sync.as_ref()).map(|p| p.copy.clone()) else { return };
+    let ask = !replace && changed_here(app, &copy);
+    let Some(st) = app.github.as_mut() else { return };
+    let step = match st.origins.get(&copy).cloned() {
+        _ if ask => PanelStep::Replace,
+        Some(origin) => match st.fetch(origin.place(), &origin.path, ctx) {
+            Ok(()) => PanelStep::Fetching,
+            Err(e) => PanelStep::Failed(e),
+        },
+        None => PanelStep::Failed(Fail::new("This file's name can't be kept on the device.", "")),
+    };
+    if let Some(panel) = st.sync.as_mut() {
+        panel.step = step;
+    }
+}
+
+/// What a button of GitHub's window asked for.
+enum Asked {
+    Pull { replace: bool },
+    Upload,
+    Check,
+    Back,
+    Close,
+}
+
+/// GitHub's window, while it shows: where the copy in front came from, when it was downloaded and
+/// uploaded, whether the file changed on GitHub since (as the listing last read says) and whether
+/// this device has changes not uploaded; Download Again (over changes not uploaded only when
+/// that is said yes to), Upload and Check Again.
+fn sync_dialog(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(copy) = app.github.as_ref().and_then(|st| st.sync.as_ref()).map(|p| p.copy.clone()) else { return };
+    let changed = changed_here(app, &copy);
+    let may_upload = can_upload(app) && front_copy(app).as_deref() == Some(copy.as_str());
+    let lang = app.ui.language;
+    let Some(st) = app.github.as_mut() else { return };
+    let Some(origin) = st.origins.get(&copy).cloned() else {
+        st.sync = None;
+        return;
+    };
+    let remote = st.remote(&origin);
+    let checking = matches!(st.job, Some(Job::Tree(_)));
+    let busy_now = st.job.is_some();
+    let (listed, failed) = (st.listed, st.list_failed.clone());
+    let Some(panel) = st.sync.as_ref() else { return };
+    let t = Tokens::get(ctx);
+    let now = now();
+    let mut asked = None;
+    let width = (ctx.content_rect().width() - 48.0).clamp(260.0, 420.0);
+    egui::Modal::new(egui::Id::unique("monun.github.sync")).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.label(RichText::new("GitHub").font(theme::ui_bold(16.0)).color(t.text));
+        let place = format!("{}/{} · {}", origin.owner, origin.repo, origin.branch);
+        ui.label(RichText::new(place).font(theme::ui_font(12.5)).color(t.text_dim));
+        ui.label(RichText::new(&origin.path).font(theme::ui_font(13.0)).color(t.text));
+        ui.add_space(8.0);
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let text = |ui: &mut Ui, s: &str, color: egui::Color32| {
+            ui.add(egui::Label::new(RichText::new(s).font(theme::ui_font(13.0)).color(color)).wrap());
+        };
+        let never = || lang.tr("not yet").to_owned();
+        egui::Grid::new("monun.github.sync.state").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            let label = |ui: &mut Ui, s: &str| {
+                ui.label(RichText::new(lang.tr(s)).font(theme::ui_font(13.0)).color(t.text_dim));
+            };
+            label(ui, "Downloaded");
+            text(ui, &ago(lang, origin.fetched, now).unwrap_or_else(never), t.text);
+            ui.end_row();
+            if origin.pushed > 0 {
+                label(ui, "Uploaded");
+                text(ui, &ago(lang, origin.pushed, now).unwrap_or_else(never), t.text);
+                ui.end_row();
+            }
+            label(ui, "On GitHub");
+            match (remote, &failed) {
+                _ if checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        text(ui, lang.tr("Checking…"), t.text_dim);
+                    });
+                }
+                (Remote::Same, _) => text(ui, lang.tr("Not changed since it was downloaded."), t.text),
+                (Remote::Newer, _) => text(ui, lang.tr("Changed on GitHub since it was downloaded."), t.warning),
+                (Remote::Gone, _) => text(ui, lang.tr("No longer in the repository."), t.danger),
+                (Remote::Unknown, Some(e)) => text(ui, &lang.tr("Couldn't check: {detail}").replace("{detail}", &e.text(lang)), t.danger),
+                (Remote::Unknown, None) => text(ui, lang.tr("Not checked yet."), t.text_dim),
+            }
+            ui.end_row();
+            label(ui, "On this device");
+            if changed {
+                text(ui, lang.tr("Changes not uploaded to GitHub."), t.accent_text);
+            } else {
+                text(ui, lang.tr("No changes."), t.text);
+            }
+            ui.end_row();
+            label(ui, "Checked");
+            ui.horizontal(|ui| {
+                text(ui, &ago(lang, listed, now).unwrap_or_else(never), t.text);
+                if ui.add_enabled(!busy_now, egui::Button::new(lang.tr("Check Again"))).clicked() {
+                    asked = Some(Asked::Check);
+                }
+            });
+            ui.end_row();
+        });
+        ui.add_space(10.0);
+        match &panel.step {
+            PanelStep::Status => {
+                let mut buttons =
+                    vec![if remote == Remote::Newer { DialogButton::confirm("Download again") } else { DialogButton::neutral("Download again") }];
+                if may_upload {
+                    buttons.push(DialogButton::neutral("Upload to GitHub").enabled(changed));
+                }
+                buttons.push(DialogButton::neutral("Close"));
+                match dialog_buttons(ui, &buttons) {
+                    Some(0) => asked = Some(Asked::Pull { replace: false }),
+                    Some(1) if may_upload => asked = Some(Asked::Upload),
+                    Some(_) => asked = Some(Asked::Close),
+                    None if escape => asked = Some(Asked::Close),
+                    None => {}
+                }
+            }
+            PanelStep::Replace => {
+                text(ui, lang.tr("This device's copy has changes not uploaded to GitHub."), t.warning);
+                text(ui, lang.tr("Downloading it again replaces those changes."), t.text_dim);
+                ui.add_space(8.0);
+                match dialog_buttons(ui, &[DialogButton::discard("Download from GitHub"), DialogButton::neutral("Cancel")]) {
+                    Some(0) => asked = Some(Asked::Pull { replace: true }),
+                    Some(_) => asked = Some(Asked::Back),
+                    None if escape => asked = Some(Asked::Back),
+                    None => {}
+                }
+            }
+            PanelStep::Fetching => {
+                busy(ui, &lang.tr("Downloading {name} again…").replace("{name}", origin.name()), &t);
+                if dialog_buttons(ui, &[DialogButton::neutral("Close")]).is_some() || escape {
+                    asked = Some(Asked::Close);
+                }
+            }
+            PanelStep::Failed(e) => {
+                text(ui, &e.text(lang), t.danger);
+                ui.add_space(8.0);
+                match dialog_buttons(ui, &[DialogButton::neutral("Download again"), DialogButton::neutral("Close")]) {
+                    Some(0) => asked = Some(Asked::Pull { replace: false }),
+                    Some(_) => asked = Some(Asked::Close),
+                    None if escape => asked = Some(Asked::Close),
+                    None => {}
+                }
+            }
+        }
+    });
+    match asked {
+        Some(Asked::Pull { replace }) => pull(app, ctx, replace),
+        Some(Asked::Upload) => {
+            st.sync = None;
+            ask_upload(app);
+        }
+        Some(Asked::Check) => st.check(ctx, 0),
+        Some(Asked::Back) => {
+            if let Some(panel) = st.sync.as_mut() {
+                panel.step = PanelStep::Status;
+            }
+        }
+        Some(Asked::Close) => st.sync = None,
+        None => {}
+    }
 }
 
 /// Upload, pressed: the copy saved if it has changes not saved, then sent on a thread as one
@@ -904,8 +1327,14 @@ enum Pressed {
     Again,
 }
 
-/// Upload to GitHub's dialog, while it is asked for: the commit's message, then how it went.
+/// The GitHub dialogs over the files, while one is asked for: GitHub's window, Upload to GitHub.
 pub fn dialog(app: &mut SheetApp, ctx: &egui::Context) {
+    sync_dialog(app, ctx);
+    upload_dialog(app, ctx);
+}
+
+/// Upload to GitHub's dialog, while it is asked for: the commit's message, then how it went.
+fn upload_dialog(app: &mut SheetApp, ctx: &egui::Context) {
     let lang = app.ui.language;
     let unsaved = app.session.active().is_some_and(|d| d.is_dirty());
     let Some(st) = app.github.as_mut() else { return };
@@ -993,6 +1422,14 @@ pub fn dialog(app: &mut SheetApp, ctx: &egui::Context) {
 pub(crate) fn back_to_files(app: &mut SheetApp) -> bool {
     let files_open = app.session.active().is_some();
     match app.github.as_mut() {
+        // An upload on its way stays, its dialog with it: back does nothing meanwhile.
+        Some(st) if st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Sending(_))) => true,
+        // GitHub's window or the upload's dialog closes first (a download goes on).
+        Some(st) if st.sync.is_some() || st.upload.is_some() => {
+            st.sync = None;
+            st.upload = None;
+            true
+        }
         Some(st) if st.browsing && files_open => {
             st.browsing = false;
             true
@@ -1007,6 +1444,21 @@ fn file_icon(name: &str) -> Icon {
     match FileKind::from_path(name) {
         Some(FileKind::Xlsx | FileKind::Xls | FileKind::Xlsb | FileKind::Ods | FileKind::Csv | FileKind::Tsv) => crate::file_tabs::file_icon(None),
         _ => crate::file_tabs::file_icon(Some(TextKind::of_name(name))),
+    }
+}
+
+/// What a file's row of the list says at its right: its size, and for a file downloaded here when
+/// it was, or that it changed on GitHub since (then `true`: said in the warning colour).
+fn aside(st: &State, e: &Entry, lang: crate::i18n::Language, now: u64) -> (String, bool) {
+    let size = size_text(e.size);
+    let copy = copy_path(&st.cache, &st.settings, &e.path).map(|c| c.to_string_lossy().into_owned());
+    match copy.as_deref().and_then(|c| st.origins.get(c)) {
+        Some(o) if !e.sha.is_empty() && e.sha != o.sha => (format!("{size} · {}", lang.tr("newer on GitHub")), true),
+        Some(o) => match ago(lang, o.fetched.max(o.pushed), now) {
+            Some(when) => (format!("{size} · {}", lang.tr("downloaded {when}").replace("{when}", &when)), false),
+            None => (size, false),
+        },
+        None => (size, false),
     }
 }
 
@@ -1179,14 +1631,16 @@ fn files(ui: &mut Ui, st: &mut State, (lang, t): (crate::i18n::Language, &Tokens
     let rows = if finding { found(tree, &st.find) } else { listing(tree, &st.folder) };
     if !finding && !st.folder.is_empty() {
         let up = st.folder.rsplit_once('/').map_or(String::new(), |(up, _)| up.to_string());
-        if row(ui, (Icon::Back, "..", ""), width, t).clicked() {
+        if row(ui, (Icon::Back, "..", "", t.text_dim), width, t).clicked() {
             *act = Some(Act::Folder(up));
         }
     }
+    let now = now();
     for e in &rows {
-        let (icon, aside) = if e.dir { (Icon::Folder, String::new()) } else { (file_icon(e.name()), size_text(e.size)) };
+        let (icon, (aside, newer)) = if e.dir { (Icon::Folder, (String::new(), false)) } else { (file_icon(e.name()), aside(st, e, lang, now)) };
         let name = if finding { e.path.as_str() } else { e.name() };
-        if row(ui, (icon, name, &aside), width, t).clicked() {
+        let aside_color = if newer { t.warning } else { t.text_dim };
+        if row(ui, (icon, name, &aside, aside_color), width, t).clicked() {
             *act = Some(if e.dir { Act::Folder(e.path.clone()) } else { Act::Open(e.path.clone()) });
         }
     }
@@ -1262,7 +1716,7 @@ fn crumbs(ui: &mut Ui, repo: &str, folder: &str, t: &Tokens, act: &mut Option<Ac
 
 /// A file or folder of the list: its icon, its name, and its size at the right; tall enough for a
 /// finger.
-fn row(ui: &mut Ui, (icon, name, aside): (Icon, &str, &str), width: f32, t: &Tokens) -> egui::Response {
+fn row(ui: &mut Ui, (icon, name, aside, aside_color): (Icon, &str, &str, egui::Color32), width: f32, t: &Tokens) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     if resp.is_pointer_button_down_on() {
@@ -1277,9 +1731,9 @@ fn row(ui: &mut Ui, (icon, name, aside): (Icon, &str, &str), width: f32, t: &Tok
     let aside_w = if aside.is_empty() {
         0.0
     } else {
-        let g = ui.painter().layout_no_wrap(aside.to_string(), theme::ui_font(12.0), t.text_dim);
+        let g = ui.painter().layout_no_wrap(aside.to_string(), theme::ui_font(12.0), aside_color);
         let w = g.size().x;
-        ui.painter().galley(pos2(r.right() - 8.0 - w, r.center().y - g.size().y / 2.0), g, t.text_dim);
+        ui.painter().galley(pos2(r.right() - 8.0 - w, r.center().y - g.size().y / 2.0), g, aside_color);
         w + 16.0
     };
     let room = (r.width() - 44.0 - aside_w).max(40.0);
@@ -1351,7 +1805,7 @@ mod tests {
 
     #[test]
     fn the_projects_are_the_json_files_right_in_the_monun_folder() {
-        let e = |path: &str, dir: bool| Entry { path: path.into(), dir, size: 0 };
+        let e = |path: &str, dir: bool| Entry { path: path.into(), dir, ..Entry::default() };
         let tree = [
             e(".monun", true),
             e(".monun/Plans.json", false),
@@ -1363,6 +1817,64 @@ mod tests {
             e("docs/.monun/Deep.json", false),
         ];
         assert_eq!(project_files(&tree), [".monun/Plans.json"]);
+    }
+
+    #[test]
+    fn a_tree_gives_each_files_blob() {
+        let body = br#"{"tree":[{"path":"a.md","type":"blob","size":3,"sha":"abc"},{"path":"d","type":"tree","sha":"def"}]}"#;
+        let (tree, _) = parse_tree(body).unwrap_or_default();
+        assert_eq!(tree.iter().map(|e| e.sha.as_str()).collect::<Vec<_>>(), ["abc", ""], "a folder's is no file's");
+    }
+
+    #[test]
+    fn times_read_as_how_long_ago() {
+        let en = crate::i18n::Language::En;
+        assert_eq!(ago(en, 0, 1000), None, "never");
+        assert_eq!(ago(en, 1000, 1030).as_deref(), Some("just now"));
+        assert_eq!(ago(en, 1000, 1000 + 5 * 60).as_deref(), Some("5 min ago"));
+        assert_eq!(ago(en, 1000, 1000 + 3 * 3600).as_deref(), Some("3 h ago"));
+        assert_eq!(ago(en, 1000, 1000 + 2 * 86_400).as_deref(), Some("2 d ago"));
+    }
+
+    #[test]
+    fn a_copy_stands_against_github_as_the_listing_says() {
+        let cache = std::env::temp_dir().join(format!("monun-github-stand-{}", std::process::id()));
+        let mut st = State::new(settings(), cache.clone());
+        let origin = Origin::new(&settings(), "a.md", "old".into());
+        assert_eq!(st.remote(&origin), Remote::Unknown, "not listed yet");
+        let entry = |sha: &str| Entry { path: "a.md".into(), size: 2048, sha: sha.into(), ..Entry::default() };
+        st.tree = Some(vec![entry("old")]);
+        assert_eq!(st.remote(&origin), Remote::Same);
+        st.tree = Some(vec![entry("new")]);
+        assert_eq!(st.remote(&origin), Remote::Newer);
+        st.tree = Some(vec![]);
+        assert_eq!(st.remote(&origin), Remote::Gone);
+        let elsewhere = Origin { repo: "other".into(), ..origin.clone() };
+        assert_eq!(st.remote(&elsewhere), Remote::Unknown, "another repository's");
+        // The list's row says it too.
+        let copy = copy_path(&cache, &settings(), "a.md").map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        st.origins.insert(copy, origin);
+        let en = crate::i18n::Language::En;
+        assert_eq!(aside(&st, &entry("new"), en, now()), ("2 KB · newer on GitHub".into(), true));
+        assert_eq!(aside(&st, &entry("old"), en, now()), ("2 KB · downloaded just now".into(), false));
+        assert_eq!(aside(&st, &Entry { path: "b.md".into(), size: 5, ..Entry::default() }, en, now()), ("5 B".into(), false));
+    }
+
+    #[test]
+    fn whether_a_copys_file_changed_is_worked_out_again_as_it_changes() {
+        let cache = std::env::temp_dir().join(format!("monun-github-local-{}", std::process::id()));
+        let mut st = State::new(settings(), cache.clone());
+        let copy = cache.join("x.md");
+        let _ = std::fs::create_dir_all(&cache);
+        let _ = std::fs::write(&copy, "one");
+        let copy = copy.to_string_lossy().into_owned();
+        st.set_origin(copy.clone(), Origin::new(&settings(), "x.md", blob_sha(b"one")));
+        assert!(!st.file_changed(&copy));
+        let _ = std::fs::write(&copy, "one and two");
+        assert!(st.file_changed(&copy), "a new size");
+        st.set_origin(copy.clone(), Origin::new(&settings(), "x.md", blob_sha(b"one and two")));
+        assert!(!st.file_changed(&copy), "uploaded: as GitHub has it again");
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]

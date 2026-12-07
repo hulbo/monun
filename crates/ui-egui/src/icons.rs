@@ -112,6 +112,8 @@ pub enum Icon {
     Script,
     Pen,
     Share,
+    /// To and from GitHub: an arrow down beside one up.
+    Sync,
     Search,
     Settings,
     /// Light/dark appearance: a circle, its right half filled.
@@ -822,6 +824,12 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.line(&[(4.0, 7.0), (4.0, 13.0), (12.0, 13.0), (12.0, 7.0)], c, 1.2);
             g.line(&[(8.0, 10.0), (8.0, 2.5)], c, 1.2);
             g.line(&[(5.5, 5.0), (8.0, 2.5), (10.5, 5.0)], c, 1.2);
+        }
+        Icon::Sync => {
+            g.line(&[(5.0, 2.5), (5.0, 13.0)], c, 1.3);
+            g.line(&[(2.5, 10.5), (5.0, 13.0), (7.5, 10.5)], c, 1.3);
+            g.line(&[(11.0, 13.5), (11.0, 3.0)], c, 1.3);
+            g.line(&[(8.5, 5.5), (11.0, 3.0), (13.5, 5.5)], c, 1.3);
         }
         Icon::Settings => {
             g.circle(8.0, 8.0, 5.0, None, Some(c));

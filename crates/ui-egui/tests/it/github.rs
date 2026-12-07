@@ -544,3 +544,131 @@ fn back_closes_the_list_shown_over_the_files_before_going_back_a_file() {
     back(&mut h);
     assert_eq!(title(&h), titles[0]);
 }
+
+/// The repository's list as GitHub's `git/trees` answers it, `docs/plan.md` named by the blob
+/// GitHub has now (`plan`).
+fn tree_of(plan: &[u8]) -> Vec<u8> {
+    json!({"truncated": false, "tree": [
+        {"path": "docs", "type": "tree"},
+        {"path": "docs/plan.md", "type": "blob", "size": plan.len(), "sha": blob_sha(plan)},
+        {"path": "readme.txt", "type": "blob", "size": 5, "sha": "5"},
+    ]})
+    .to_string()
+    .into_bytes()
+}
+
+/// `someone/notes` with `docs/plan.md` as GitHub has it now (`plan`); while `failing`, a download
+/// of it fails, slowly.
+fn changing_notes(plan: Arc<Mutex<Vec<u8>>>, failing: Arc<std::sync::atomic::AtomicBool>) -> (u16, std::sync::mpsc::Receiver<Got>) {
+    serve(move |got| {
+        let now = plan.lock().unwrap().clone();
+        if got.is("GET", "/repos/someone/notes/git/trees/main?recursive=1") {
+            ("200 OK", tree_of(&now))
+        } else if got.is("GET", "/repos/someone/notes/contents/docs/plan.md?ref=main") {
+            if failing.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(400));
+                ("500 Internal Server Error", br#"{"message":"Server Error"}"#.to_vec())
+            } else {
+                ("200 OK", now)
+            }
+        } else {
+            ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec())
+        }
+    })
+}
+
+/// The title bar's GitHub button, pressed: GitHub's window.
+fn github_window(h: &mut H) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "GitHub").click();
+    h.run_steps(3);
+}
+
+/// Clicks `label` in a dialog once it has settled where it shows (a dialog grown is centred again
+/// a frame later).
+fn press(h: &mut H, label: &str) {
+    h.run_steps(3);
+    h.get_by_label(label).click();
+    h.run_steps(2);
+}
+
+#[test]
+fn a_file_open_shows_how_it_stands_on_github_and_is_downloaded_again_from_there() {
+    let cache = cache("pull");
+    let plan = Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (port, _got) = changing_notes(plan.clone(), failing.clone());
+    // A phone's screen: the copy is read-only, and downloaded again all the same.
+    let mut h = harness(port, &cache, false);
+    open_plan(&mut h);
+    github_window(&mut h);
+    until(&mut h, "as GitHub has it", |h| h.query_by_label("Not changed since it was downloaded.").is_some());
+    assert_eq!(h.query_all_by_label("just now").count(), 2, "downloaded and checked just now");
+    assert!(h.query_by_label("No changes.").is_some());
+    assert!(h.query_by_label("Upload to GitHub").is_none(), "nothing uploaded from a phone's screen");
+    // Changed on GitHub: Check Again says so.
+    let theirs = "# Plan\n\nStep one, changed on GitHub.\n";
+    *plan.lock().unwrap() = theirs.as_bytes().to_vec();
+    press(&mut h, "Check Again");
+    until(&mut h, "changed on GitHub", |h| h.query_by_label("Changed on GitHub since it was downloaded.").is_some());
+    // Downloaded again: GitHub's version open, a toast says so, the window closed.
+    press(&mut h, "Download again");
+    until(&mut h, "GitHub's version", |h| text(h).contains("changed on GitHub"));
+    h.run_steps(2);
+    assert!(!h.state().github.as_ref().unwrap().syncing());
+    assert!(h.state().toast.as_ref().is_some_and(|(t, _)| t == "Downloaded plan.md from GitHub."), "{:?}", h.state().toast);
+    let uid = h.state().session.active().unwrap().uid;
+    // Nothing changed since: it stays open as it is.
+    github_window(&mut h);
+    press(&mut h, "Download again");
+    until(&mut h, "said so", |h| h.state().toast.as_ref().is_some_and(|(t, _)| t == "plan.md is as GitHub has it."));
+    assert_eq!(h.state().session.active().unwrap().uid, uid, "not opened again");
+    // Failing: the window says why.
+    failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    github_window(&mut h);
+    press(&mut h, "Download again");
+    until(&mut h, "the failure", |h| h.query_by_label_contains("GitHub answered 500").is_some());
+    press(&mut h, "Close");
+    // Its window closed while it fails (back, on a phone): a message over the file says why.
+    github_window(&mut h);
+    press(&mut h, "Download again");
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::BrowserBack,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+    assert!(!h.state().github.as_ref().unwrap().syncing(), "back closed the window");
+    until(&mut h, "the message", |h| h.state().message.as_ref().is_some_and(|(_, m)| m.contains("GitHub answered 500")));
+    assert_eq!(h.state().session.active().unwrap().uid, uid, "the file stays: back closed only the window");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn downloading_again_over_changes_not_uploaded_is_asked_first() {
+    let cache = cache("pull-over");
+    let plan = Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
+    let (port, _got) = changing_notes(plan, Arc::default());
+    let mut h = harness(port, &cache, true);
+    open_plan(&mut h);
+    h.state_mut().run("doc.setText", json!({"text": "# Plan\n\nStep two, here.\n"})).unwrap();
+    h.run_steps(2);
+    github_window(&mut h);
+    until(&mut h, "the window", |h| h.query_by_label("Changes not uploaded to GitHub.").is_some());
+    assert_eq!(h.query_all_by_label("Upload to GitHub").count(), 2, "uploaded from here too, on a wide window (and the title bar)");
+    // Asked first: Cancel keeps the changes.
+    press(&mut h, "Download again");
+    assert!(h.query_by_label("Downloading it again replaces those changes.").is_some());
+    press(&mut h, "Cancel");
+    assert!(h.query_by_label("Not changed since it was downloaded.").is_some(), "back to how it stands");
+    assert!(text(&h).contains("Step two, here."));
+    // Said yes to: GitHub's version replaces them.
+    press(&mut h, "Download again");
+    press(&mut h, "Download from GitHub");
+    until(&mut h, "GitHub's version", |h| text(h) == PLAN);
+    assert!(!h.state().session.active().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(&cache);
+}

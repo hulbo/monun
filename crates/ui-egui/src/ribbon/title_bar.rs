@@ -123,6 +123,8 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     {
         gh.browsing = true;
     }
+    // A copy of the repository's file in front: how it stands against GitHub, Download Again.
+    let github = crate::github::bar_button(app, ui, vec2(26.0, ch));
     // A copy of the repository's file changed on a wide window: sent back as a commit.
     if crate::github::can_upload(app) && icon_button(ui, Icon::Share, t.text_dim, "Upload to GitHub", vec2(26.0, ch)).clicked() {
         crate::github::ask_upload(app);
@@ -151,6 +153,12 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     redo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_redo, "Redo"));
     if redo.clicked() && can_redo {
         app.run_or_alert("edit.redo", json!({}));
+    }
+    // On a phone's screen GitHub's button takes More's room: what More offers is in File too.
+    if narrow && github {
+        let quick = ui.cursor().left() - quick_from;
+        ui.ctx().data_mut(|d| d.insert_temp(quick_id, quick));
+        return;
     }
     let more = icon_button(ui, Icon::More, t.text_dim, "More commands", vec2(26.0, ch));
     egui::Popup::menu(&more).show(|ui| {
