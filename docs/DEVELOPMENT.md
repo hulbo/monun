@@ -72,7 +72,7 @@ adb logcat -s monun                                                          # �
   - 패널은 그룹 · 폴더 · 파일을 바꾸는 메뉴와 끌기를 뺍니다(`Rows::fixed`).
   - 저장소 트리에 없는 파일은 `Item::unavailable`로 흐리게, 누를 수 없게 그립니다.
   - 알림(`tell_missing`)은 안드로이드에서 띄우지 않습니다.
-  - 루트의 메모(`memos::root_file`)는 안드로이드에서 쓰지 않습니다.
+  - 루트의 메모(`memos::root_file`)는 안드로이드에서 쓰지 않습니다. 메모는 설정(`ui.memos`)에 두는데 안드로이드는 `ui.json`을 남기지 않으므로, 메모를 고칠 때마다(`memos::persist`) 사본 폴더의 `memos.json`에 쓰고(`github::keep_memos`) 다음 실행의 첫 프레임에 읽습니다(`github::load_memos`). 사본의 경로로 묶이므로 다시 받아도 그대로 남고, GitHub에는 올라가지 않습니다.
   - 사본으로 연 문서는 어떻게 열었든(그룹의 파일이 다시 열릴 때도) 매 프레임 읽기 전용으로 둡니다. 넓은 창에서 출처(`copies.json`)를 아는 사본만 쓸 수 있습니다(`github::tick`).
   - 폰(좁은 화면)에서도 프로젝트 단추를 제목 표시줄에 둡니다.
 - 문서 뷰어: 기능 `github`, `pdf`, `word`, `hwp`, `diagrams`를 켭니다(`slides`는 WebView2, `api`는 데스크톱 전용). 안드로이드에는 PC의 글꼴 폴더가 없어서, 한글 문서(`hwp_view::render`)는 `/system/fonts`의 Noto CJK · Roboto · Droid Sans Mono를 읽고 대체 글꼴을 Noto Serif/Sans CJK KR로 두며, Word 문서(`word_view::android_fonts`)는 `NotoSansCJK-Regular.ttc`를 WordCraft의 `FontDb::add_font`로 넣습니다(WordCraft의 대체 목록이 Noto Sans CJK SC/JP를 찾음). Mermaid 다이어그램(`monun_markdown::diagram`)은 fontdb가 안드로이드의 글꼴 폴더를 모르므로 `/system/fonts`의 `NotoSansCJK-Regular.ttc` · `Roboto-Regular.ttf`를 파일로 넣어 그리고, 글자 폭은 mermaid-rs-renderer가 글꼴을 찾지 못해 어림셈(한글 한 글자 1em)으로 잽니다. PDF가 품지 않은 CJK 글꼴의 대체는 PdfCraft가 Windows · macOS의 정해진 글꼴로만 하므로, 안드로이드에서는 빠집니다.

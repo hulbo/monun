@@ -5,7 +5,8 @@
 //! memo, each a card of its file's name and what it says ([`panel`]).
 //! They are 모눈's own, kept by the file's path, not in the .md: a work document stays as it is.
 //! A file under the working root folder keeps its memos in the root ([`root_file`]), so they go to
-//! other PCs with it (git); any other with the interface's settings ([`crate::UiState::memos`]).
+//! other PCs with it (git); any other with the interface's settings ([`crate::UiState::memos`]),
+//! on Android in a file beside the repository's copies ([`crate::github::keep_memos`]).
 //! A memo remembers its paragraph's line and first words, and follows the paragraph as the text
 //! around it changes; one whose paragraph is gone shows first in the panel, dimmed.
 
@@ -114,11 +115,13 @@ fn live_text(app: &SheetApp) -> String {
     app.doc_view.draft.as_ref().map(|d| d.text.clone()).or_else(|| crate::doc_view::active_document(app).map(|(_, _, t)| t)).unwrap_or_default()
 }
 
-/// Writes the interface's settings now (the desktop's `ui.json`), so a memo outlasts a crash.
+/// Writes the interface's settings now (the desktop's `ui.json`), so a memo outlasts a crash. The
+/// Android app keeps no `ui.json`: its memos go beside its copies ([`crate::github::keep_memos`]).
 fn persist(app: &SheetApp) {
     if let Some(save) = &app.services.save_ui {
         save(&app.ui);
     }
+    crate::github::keep_memos(app);
 }
 
 /// Whether two paths are the same file's: regardless of case and of / or \ on Windows.

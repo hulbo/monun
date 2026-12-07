@@ -52,6 +52,9 @@ const FOUND_MAX: usize = 200;
 /// Where the copies' origins are kept, in the copies' folder.
 const ORIGINS: &str = "copies.json";
 
+/// Where the memos on copies are kept, in the copies' folder: the Android app keeps no `ui.json`.
+const MEMOS: &str = "memos.json";
+
 /// What an upload over a change made on GitHub comes back with ([`Step::Conflict`] says it).
 const CONFLICT: &str = "The file changed on GitHub.";
 
@@ -315,8 +318,10 @@ pub struct State {
     /// failed, if it did.
     listed: u64,
     list_failed: Option<Fail>,
-    /// Whether each copy's file differs from the blob it came from ([`State::changed_here`]).
+    /// Whether each copy's file differs from the blob it came from ([`State::file_changed`]).
     local: std::collections::HashMap<String, Local>,
+    /// The memos kept beside the copies were taken in ([`load_memos`]).
+    memos_loaded: bool,
 }
 
 impl State {
@@ -350,6 +355,7 @@ impl State {
             listed: 0,
             list_failed: None,
             local: std::collections::HashMap::new(),
+            memos_loaded: false,
         }
     }
 
@@ -698,9 +704,43 @@ pub(crate) fn tick(app: &mut SheetApp, ctx: &egui::Context) {
     if app.github.is_none() {
         return;
     }
+    load_memos(app);
     poll(app, ctx);
     poll_upload(app, ctx);
     sync_read_only(app);
+}
+
+/// Keeps the memos (the interface's settings', [`crate::UiState::memos`]) in the copies' folder, as
+/// the desktop keeps them in `ui.json`: the Android app keeps no `ui.json`. A copy's memos are kept
+/// by its path, which stays as the file is downloaded again; they never go to GitHub.
+pub(crate) fn keep_memos(app: &SheetApp) {
+    let Some(st) = app.github.as_ref() else { return };
+    let written = serde_json::to_vec_pretty(&app.ui.memos)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| std::fs::create_dir_all(&st.cache).and_then(|()| std::fs::write(st.cache.join(MEMOS), bytes)).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        log::warn!("{MEMOS}: {e}");
+    }
+}
+
+/// Takes in the memos kept in the copies' folder ([`keep_memos`]), once a run: those the settings
+/// don't have yet.
+fn load_memos(app: &mut SheetApp) {
+    let Some(st) = app.github.as_mut() else { return };
+    if std::mem::replace(&mut st.memos_loaded, true) {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(st.cache.join(MEMOS)) else { return };
+    match serde_json::from_slice::<Vec<crate::memos::DocMemo>>(&bytes) {
+        Ok(kept) => {
+            for m in kept {
+                if !app.ui.memos.iter().any(|o| o.id == m.id && o.path == m.path) {
+                    app.ui.memos.push(m);
+                }
+            }
+        }
+        Err(e) => log::warn!("{MEMOS}: {e}"),
+    }
 }
 
 /// The repository's projects in `tree`: the files right in its `.monun` folder named `*.json`, as

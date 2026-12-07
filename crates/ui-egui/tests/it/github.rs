@@ -672,3 +672,34 @@ fn downloading_again_over_changes_not_uploaded_is_asked_first() {
     assert!(!h.state().session.active().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn memos_on_a_copy_are_kept_on_the_device_and_back_at_the_next_start() {
+    use egui::accesskit::Role;
+    let cache = cache("memos");
+    let plan = || Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
+    let (port, _got) = notes(plan(), |_| ("500 Internal Server Error", vec![]));
+    // A phone's: it keeps no ui.json.
+    let mut h = harness(port, &cache, false);
+    assert!(h.state().services.save_ui.is_none());
+    open_plan(&mut h);
+    h.get_by_label("Step one.").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Add Memo").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::MultilineTextInput, "Memo").type_text("Check the dates");
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    // Kept beside the copies.
+    let kept = std::fs::read_to_string(cache.join("memos.json")).unwrap();
+    assert!(kept.contains("Check the dates"), "{kept}");
+    // The app started again: the memo is back, its paragraph marked.
+    let (port, _got) = notes(plan(), |_| ("500 Internal Server Error", vec![]));
+    let mut again = harness(port, &cache, false);
+    again.run_steps(2);
+    assert_eq!(again.state().ui.memos.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Check the dates"]);
+    open_plan(&mut again);
+    assert!(again.query_by_role_and_label(Role::Button, "Memo").is_some(), "the paragraph marked again");
+    let _ = std::fs::remove_dir_all(&cache);
+}
