@@ -18,7 +18,9 @@ Cargo workspace, layered (`cargo xtask layers`): `core`/`numfmt` → `formula`/`
 `model`/`calc`/`xlsx` → `chart` → `engine` → `ui-egui`/`mcp` → `apps/monun` (desktop),
 `apps/monun-cli`, `apps/monun-web`, `apps/monun-android` (a GitHub repository's viewer in the making, built
 and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROID.md`, the design
-`docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on egui.
+`docs/DEVELOPMENT.md`). Nothing below `ui-egui` depends on egui. The Android app's input methods
+(Korean, on a phone's keyboard and DeX's) go through a Java view, `apps/monun-android/java/`, that
+its `build.rs` compiles with javac and d8 into a dex the library embeds (`src/text_input.rs`).
 - Worksheet functions: `crates/functions/src/*.rs` (`f!(...)` rows plus tests).
 - Commands (every user-visible action): `crates/engine/src/cmd/*`; UI-only ones in `crates/ui-egui`.
 - UI: `crates/ui-egui` (ribbon, grid painting in `grid/quadrant.rs` and `grid/cell_paint.rs`,

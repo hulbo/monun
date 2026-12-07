@@ -11,6 +11,7 @@ use monun_ui_egui::{Services, SheetApp};
 use winit::platform::android::activity::AndroidApp;
 
 mod clipboard;
+mod text_input;
 
 /// Where the repository read and its token are kept, in the app's own storage.
 const SETTINGS: &str = "github.json";
@@ -49,6 +50,9 @@ fn android_main(android: AndroidApp) {
             app.github = Some(github::State::new(settings, cache));
             SheetApp::setup_context_for_language(&cc.egui_ctx, app.ui.dark, app.ui.language);
             cc.egui_ctx.add_plugin(CopyOut);
+            // Korean and other composed text from the input methods (a phone's keyboard, DeX's).
+            text_input::start(&cc.egui_ctx);
+            cc.egui_ctx.add_plugin(text_input::ImeOut::default());
             Ok(Box::new(Shell { app, android, insets: None, data, wide: None }))
         }),
     );
@@ -122,6 +126,7 @@ impl Shell {
 
 impl eframe::App for Shell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        text_input::take(&mut raw.events);
         monun_ui_egui::clipboard_keys::translate(&mut raw.events, clipboard::text);
         self.app.raw_input_hook(ctx, raw);
         let Some(bars) = self.bars() else { return };
