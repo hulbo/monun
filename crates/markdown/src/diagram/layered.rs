@@ -15,7 +15,9 @@
 //! written in, and a band across the drawing left empty by lining up closes.
 //!
 //! An arrow bends clear of the frames of groups it doesn't join and of the nodes beside its ends,
-//! and a label another arrow runs through moves along its own arrow, out of the way.
+//! and a label another arrow runs through moves along its own arrow, out of the way. Labels wider
+//! than their nodes keep the nodes of a rank apart, as Mermaid's labels take room as nodes do, and
+//! an arrow into a node under another's label comes down beside the label.
 //!
 //! An arrow from or to a group (`daily ==> monthly`) is laid out as one from its last node or to its
 //! first, and drawn from or to the group's frame.
@@ -69,6 +71,8 @@ const LOOP_LABEL_GAP: f32 = 8.0;
 const LOOP_CLEAR: f32 = 8.0;
 /// Round a label, kept clear of other arrows.
 const LABEL_CLEAR: f32 = 3.0;
+/// Across the flow between the labels of arrows side by side, or a label and a neighbour's box.
+const LABEL_GAP: f32 = 12.0;
 
 /// A point or a size along the flow (`main`) and across it (`cross`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -97,6 +101,9 @@ struct Item {
     /// lanes of arrows going back inside its group), and of that the lanes'.
     room: f32,
     lane_room: f32,
+    /// How far either side of its middle across the flow the labels of the arrows over it (`[0]`,
+    /// coming in) and under it (`[1]`, going out) reach, if any sit there ([`label_reach`]).
+    reach: [f32; 2],
 }
 
 /// An arrow: the items it goes through in rank order (two for neighbouring ranks), its label's
@@ -148,10 +155,12 @@ pub(super) fn relayout(graph: &Graph, layout: &mut Layout) -> bool {
     let Some(ids) = node_ids(graph, layout) else { return false };
     let horizontal = matches!(graph.direction, Direction::LeftRight | Direction::RightLeft);
     let Some(mut layers) = build(graph, layout, &ids, horizontal) else { return false };
+    label_reach(&mut layers);
     order(&mut layers);
     reserve_lanes(&mut layers);
     line_up(&mut layers);
     close_gaps(&mut layers);
+    clear_labels(&mut layers);
     let mains = rank_mains(&layers);
     clear_groups(&mut layers, &mains);
     let mut routes = Vec::with_capacity(layers.arrows.len());
@@ -276,6 +285,7 @@ fn build(graph: &Graph, layout: &Layout, ids: &[String], horizontal: bool) -> Op
             groups,
             room: 0.0,
             lane_room: 0.0,
+            reach: [0.0; 2],
         });
     }
     // An arrow to or from a group goes from or to a node of the group standing for it, the arrow
@@ -337,6 +347,7 @@ fn build(graph: &Graph, layout: &Layout, ids: &[String], horizontal: bool) -> Op
                     groups: groups.clone(),
                     room: 0.0,
                     lane_room: 0.0,
+                    reach: [0.0; 2],
                 });
                 path.push(items.len() - 1);
             }
@@ -589,6 +600,44 @@ fn interleaved<T>(entries: Vec<(Option<f32>, T)>) -> Vec<T> {
     out
 }
 
+/// Notes on each item how far across the flow the labels sitting over and under it reach: the label
+/// of an arrow to the next rank is on its straight run, over the node it goes into, or under the
+/// node it leaves when that has no other arrow and several come into the other ([`route`] bends
+/// them so), at the arrow's port there.
+fn label_reach(layers: &mut Layers) {
+    let plain: Vec<&Arrow> = layers.arrows.iter().filter(|a| !a.back && !a.looped).collect();
+    let count = |item: usize, out: bool| plain.iter().filter(|a| if out { a.path.first() } else { a.path.last() } == Some(&item)).count();
+    let mut notes: Vec<(usize, usize, f32)> = Vec::new();
+    for arrow in plain.iter().filter(|a| a.label_at.is_none()) {
+        let (Some(label), Some(&first), Some(&last)) = (arrow.label, arrow.path.first(), arrow.path.last()) else { continue };
+        let (outs, ins) = (count(first, true), count(last, false));
+        let (item, side, n) = if ins > 1 && outs < 2 { (first, 1, outs) } else { (last, 0, ins) };
+        // Its port as far off the middle as the item's ports go.
+        let off = layers.items.get(item).map_or(0.0, |it| (port(it, n.saturating_sub(1), n) - it.cross).abs());
+        notes.push((item, side, label.cross / 2.0 + off));
+    }
+    for (item, side, reach) in notes {
+        if let Some(r) = layers.items.get_mut(item).and_then(|it| it.reach.get_mut(side)) {
+            *r = r.max(reach);
+        }
+    }
+}
+
+/// How far apart the middles of two neighbours of a rank, `a` before `b`, must be: their boxes
+/// with the room between them, and the labels over or under either clear of the other's (or its
+/// box's width, where its arrows come and go).
+fn apart(layers: &Layers, a: &Item, b: &Item) -> f32 {
+    let boxes = a.size.cross / 2.0 + a.room + gap(layers, a, b) + b.size.cross / 2.0;
+    let labels = (0..2)
+        .filter(|&s| a.reach.get(s).is_some_and(|r| *r > 0.0) || b.reach.get(s).is_some_and(|r| *r > 0.0))
+        .map(|s| {
+            let wing = |it: &Item| it.reach.get(s).copied().unwrap_or(0.0).max(it.size.cross / 2.0);
+            wing(a) + wing(b) + LABEL_GAP
+        })
+        .fold(0.0, f32::max);
+    boxes.max(labels)
+}
+
 /// The places of a rank's items, `0, 1, 2…`.
 fn place_in_rank(layers: &Layers, r: usize) -> HashMap<usize, f32> {
     layers.ranks.get(r).map(|rank| rank.iter().enumerate().map(|(pos, &i)| (i, pos as f32)).collect()).unwrap_or_default()
@@ -673,7 +722,7 @@ fn settle(layers: &mut Layers, r: usize, wanted: &[f32]) {
     for (pos, &i) in rank.iter().enumerate() {
         let Some(item) = layers.items.get(i) else { return };
         if let Some(p) = prev {
-            offset += p.size.cross / 2.0 + p.room + gap(layers, p, item) + item.size.cross / 2.0;
+            offset += apart(layers, p, item);
         }
         offsets.push(offset);
         prev = Some(item);
@@ -734,7 +783,7 @@ fn close_gaps(layers: &mut Layers) {
                 && span(ia).1 <= lo + 0.5
                 && span(ib).0 >= hi - 0.5
             {
-                close = close.min(span(ib).0 - span(ia).1 - gap(layers, ia, ib));
+                close = close.min(ib.cross - ia.cross - apart(layers, ia, ib));
             }
         }
         if close > 0.5 {
@@ -744,6 +793,59 @@ fn close_gaps(layers: &mut Layers) {
     for item in &mut layers.items {
         let low = span(item).0;
         item.cross -= closings.iter().filter(|(at, _)| low >= at - 0.5).map(|(_, by)| by).sum::<f32>();
+    }
+}
+
+/// Moves out of the way an item whose arrow comes down through another arrow's label, over the node
+/// they both go into (it comes down at its own place across the flow and bends in just before the
+/// node, below the label): to the side of the label it is on, the items after it in its rank as far
+/// as they then need.
+fn clear_labels(layers: &mut Layers) {
+    let plain: Vec<usize> = (0..layers.arrows.len()).filter(|&i| layers.arrows.get(i).is_some_and(|a| !a.back && !a.looped)).collect();
+    let count = |layers: &Layers, item: usize, out: bool| {
+        plain.iter().filter_map(|&i| layers.arrows.get(i)).filter(|a| if out { a.path.first() } else { a.path.last() } == Some(&item)).count()
+    };
+    for &j in &plain {
+        let Some(arrow) = layers.arrows.get(j) else { continue };
+        let (Some(label), None, Some(&first), Some(&last)) = (arrow.label, arrow.label_at, arrow.path.first(), arrow.path.last()) else { continue };
+        // Its label is over the node it goes into, which others come into too.
+        if count(layers, last, false) < 2 || count(layers, first, true) < 2 {
+            continue;
+        }
+        let port = port_of(layers, last, j, false);
+        let (lo, hi) = (port - label.cross / 2.0 - LABEL_GAP, port + label.cross / 2.0 + LABEL_GAP);
+        for &i in plain.iter().filter(|&&i| i != j) {
+            let Some(other) = layers.arrows.get(i) else { continue };
+            let Some(&from) = other.path.iter().rev().nth(1) else { continue };
+            // One with its own label there bends at its start and comes down at the node instead.
+            let own = other.path.len() == 2 && other.label.is_some() && count(layers, from, true) > 1;
+            if other.path.last() != Some(&last) || own {
+                continue;
+            }
+            let at = port_of(layers, from, i, true);
+            if at > lo && at < hi {
+                shift(layers, from, if at >= port { hi - at } else { lo - at });
+            }
+        }
+    }
+}
+
+/// Moves `item` across the flow by `by`, and the items of its rank beyond it on that side as far as
+/// they then need to keep apart.
+fn shift(layers: &mut Layers, item: usize, by: f32) {
+    let Some(rank) = layers.items.get(item).and_then(|it| layers.ranks.get(it.rank)).cloned() else { return };
+    let Some(at) = rank.iter().position(|&i| i == item) else { return };
+    if let Some(it) = layers.items.get_mut(item) {
+        it.cross += by;
+    }
+    let onward: Vec<usize> = if by > 0.0 { rank.iter().skip(at).copied().collect() } else { rank.iter().take(at + 1).rev().copied().collect() };
+    for pair in onward.windows(2) {
+        let [near, next] = *pair else { continue };
+        let (Some(a), Some(b)) = (layers.items.get(near), layers.items.get(next)) else { continue };
+        let need = if by > 0.0 { a.cross + apart(layers, a, b) - b.cross } else { a.cross - apart(layers, b, a) - b.cross };
+        if let Some(it) = layers.items.get_mut(next) {
+            it.cross += if by > 0.0 { need.max(0.0) } else { need.min(0.0) };
+        }
     }
 }
 
@@ -1658,7 +1760,7 @@ mod tests {
         (layout, ours)
     }
 
-    const SAMPLES: [&str; 16] = [
+    const SAMPLES: [&str; 18] = [
         "flowchart LR\n    U[\"업로드<br>로컬 NAS /share/files\"] -->|\"sendFile 배치<br>ECM 등록 · 로컬 삭제\"| E[\"ECM 문서\"]\n    E -->|\"ECM 자동 변환\"| P[\"PDF 변환본\"]\n    E -->|\"OCR 마스킹 배치<br>editDocument 버전업\"| M[\"마스킹본<br>ECM 최신 버전\"]\n    P -->|\"뷰어 주석 저장<br>changePdf\"| P2[\"주석 PDF\"]\n    M --> D1[\"downloadFile<br>/api/cmmn/file/{fileId}\"]\n    P2 --> D2[\"downloadPdfFile<br>/api/cmmn/file/{fileId}/pdf\"]",
         "flowchart LR\n    A[\"운영 레거시 DB\"] -->|\"1 시험 이관<br>공고 1개 사람 + 첨부 메타\"| B[\"개발 DB\"]\n    N[\"운영 레거시 NAS\"] -->|\"2 그 파일만 임시 복사\"| L[\"로컬 폴더\"]\n    B --> APP[\"3 로컬 isbm\"]\n    L --> APP\n    APP -->|\"4 해시 대조 · 이력 확인\"| X[\"5 같은 날 삭제\"]",
         "flowchart TD\n    A[시작] --> B{확인}\n    B -->|예| C[처리]\n    B -->|아니오| D[다시 보기]\n    D --> B",
@@ -1687,6 +1789,11 @@ mod tests {
         "flowchart TD\n    C[\"전체 조회<br>저장 없음\"] --> E[\"검토 · 수정 화면<br>빈칸 · 다시 지정\"]\n    E -->|선택 삭제 · 행마다 수정| E\n    E -->|저장| F{\"검증<br>필수값 · 일자 · 겹침\"}\n    F -->|실패| G[\"사유 안내<br>화면 유지\"]\n    G --> E\n    F -->|통과| H[\"서버 저장\"]",
         // Two groups one above the other, each a request and its answer coming back.
         "flowchart LR\n    subgraph OUT[\"① 제공 (가 기관 → 나 기관) 이번 대상\"]\n      A1[\"나 기관 / 조회 시스템\"] -->|\"번호로 조회 요청\"| A2[\"가 기관<br/>ProvideController\"]\n      A2 -->|\"응답 (암호화)\"| A1\n    end\n    subgraph IN[\"② 조회 (가 기관 → 다 기관) 반대 방향 · 참고\"]\n      B1[\"가 기관<br/>requestBatch(배치/URL)\"] -->|\"번호 SOAP 요청\"| B2[\"다 기관<br/>HistoryService\"]\n      B2 -->|\"이력 응답\"| B1\n    end",
+        // Two labelled arrows from one node into two side by side, wider than the nodes, and another
+        // arrow into one of them from further back.
+        "flowchart TD\n    S((시작)) --> A(대기)\n    A -->|승인함 + 본인확인| B(승인)\n    A -->|승인하지 않음| C(거절)\n    B -->|취소 - 기록 즉시 삭제| C\n    C -->|다시 승인 - 본인확인 다시| B\n    B -->|보관기간 경과 - 기록 삭제| D(만료)\n    C --> E((끝))\n    D --> E",
+        // The same as a state diagram.
+        "stateDiagram-v2\n    [*] --> 대기\n    대기 --> 승인 : 승인함 + 본인확인\n    대기 --> 거절 : 승인하지 않음\n    승인 --> 거절 : 취소 - 기록 즉시 삭제\n    거절 --> 승인 : 다시 승인 - 본인확인 다시\n    승인 --> 만료 : 보관기간 경과 - 기록 삭제\n    거절 --> [*]\n    만료 --> [*]",
     ];
 
     const GROUP_AND_DECISION: usize = 9;

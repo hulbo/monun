@@ -84,13 +84,13 @@ pub fn svg(source: &str, dark: bool) -> Result<String, String> {
     }
 }
 
-/// The renderer's own steps (parse, lay out, write SVG), a flowchart or an ER diagram laid out as
-/// Mermaid lays it out ([`layered`]): `|"text"|` without its quotes, and each label on its arrow
-/// over a plain background.
+/// The renderer's own steps (parse, lay out, write SVG), a flowchart, an ER diagram or a state
+/// diagram laid out as Mermaid lays it out ([`layered`]): `|"text"|` without its quotes, and each
+/// label on its arrow over a plain background.
 fn draw(source: &str, options: &RenderOptions) -> Result<String, mermaid_rs_renderer::ParseError> {
     let (layout, config, kind) = laid_out(source, options)?;
     let svg = cylinders(&mermaid_rs_renderer::render_svg(&layout, &options.theme, &config));
-    let svg = if matches!(kind, DiagramKind::Flowchart | DiagramKind::Er) { without_label_borders(&svg) } else { svg };
+    let svg = if matches!(kind, DiagramKind::Flowchart | DiagramKind::Er | DiagramKind::State) { without_label_borders(&svg) } else { svg };
     Ok(styled_text(&svg))
 }
 
@@ -143,7 +143,10 @@ fn laid_out(
     if er {
         fit_tables(&mut layout, options.theme.font_size, options.theme.font_size * config.label_line_height);
     }
-    if flowchart || er {
+    // A state diagram too (the renderer's own layout crowded its states and labels together), but
+    // one with notes, which the renderer puts beside their states as it laid them out.
+    let states = graph.kind == DiagramKind::State && graph.state_notes.is_empty();
+    if flowchart || er || states {
         layered::relayout(&graph, &mut layout);
     }
     if graph.kind == DiagramKind::Sequence {
@@ -918,6 +921,33 @@ mod tests {
             assert_eq!(image.rgba.len(), image.width as usize * image.height as usize * 4);
             assert!(image.rgba.chunks(4).any(|px| px[3] > 0), "{source}: something is drawn");
         }
+    }
+
+    #[test]
+    fn a_state_diagram_is_laid_out_in_layers_but_one_with_notes_as_the_renderer_put_them() {
+        // Two labels side by side under one state, wider than the states: apart, not over each other.
+        let source = "stateDiagram-v2\n    [*] --> 대기\n    대기 --> 승인 : 승인함 + 본인확인\n    승인 --> 거절 : 취소 - 기록 즉시 삭제\n    승인 --> 만료 : 보관기간 경과 - 기록 삭제\n    거절 --> [*]\n    만료 --> [*]";
+        let (layout, _, kind) = laid_out(source, &RenderOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kind, DiagramKind::State);
+        let labels: Vec<[f32; 4]> = layout
+            .edges
+            .iter()
+            .filter_map(|e| Some((e.label.as_ref()?, e.label_anchor?)))
+            .map(|(t, (x, y))| [x - t.width / 2.0, y - t.height / 2.0, x + t.width / 2.0, y + t.height / 2.0])
+            .collect();
+        assert_eq!(labels.len(), 3);
+        for (i, a) in labels.iter().enumerate() {
+            for b in labels.iter().skip(i + 1) {
+                assert!(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1], "labels {a:?} and {b:?} apart");
+            }
+        }
+        // A note stays beside its state, in the drawing.
+        let source = "stateDiagram-v2\n    [*] --> 대기\n    대기 --> 처리 : 요청\n    note right of 대기 : 줄을 선 상태\n    처리 --> [*]";
+        let (layout, _, _) = laid_out(source, &RenderOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+        let mermaid_rs_renderer::layout::DiagramData::Graph { state_notes } = &layout.diagram else { panic!("a graph") };
+        let (Some(note), Some(state)) = (state_notes.first(), layout.nodes.get("대기")) else { panic!("the note and its state") };
+        assert!(note.x >= state.x + state.width && note.x + note.width <= layout.width, "right of its state, in the drawing");
+        assert!(note.y < state.y + state.height && note.y + note.height > state.y, "beside it");
     }
 
     #[test]
