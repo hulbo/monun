@@ -108,7 +108,9 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     let quick = ui.ctx().data(|d| d.get_temp::<f32>(quick_id)).unwrap_or(QUICK_GUESS);
     let label = egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim);
     let label_w = ui.painter().layout_no_wrap(app.ui.language.tr("AutoSave").to_string(), theme::ui_font(12.5), t.text_dim).size().x + 2.0;
-    let show_label = !narrow && width - 16.0 - quick - label_w >= super::TABS_MIN;
+    // Not in the Android app, where a save is a commit to GitHub (`github::auto_push`).
+    let autosave = !narrow && app.github.is_none();
+    let show_label = autosave && width - 16.0 - quick - label_w >= super::TABS_MIN;
     let tabs_room = width - 16.0 - quick - if show_label { label_w } else { 0.0 };
     super::tab_strip_within(app, ui, tabs_room);
     ui.add_space(if narrow { 6.0 } else { 16.0 });
@@ -129,7 +131,7 @@ fn left_side(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, ch: f32, width: f32) {
     if crate::github::can_upload(app) && icon_button(ui, Icon::Share, t.text_dim, "Upload to GitHub", vec2(26.0, ch)).clicked() {
         crate::github::ask_upload(app);
     }
-    if !narrow {
+    if autosave {
         autosave_switch(app, ui, t);
         ui.add_space(6.0);
     }

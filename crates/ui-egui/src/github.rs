@@ -13,6 +13,11 @@
 //! their groups. They are only read here ([`repo_project`]): a group's files open one by one as
 //! they are tapped, and one the repository doesn't have (a file on a PC's disk) is listed dimmed
 //! and can't be picked, with no message and nothing taken out of the group.
+//!
+//! GitHub's version is the one that counts: as the app starts, and as it comes back to the front
+//! after a while, the copies on the device are brought up to date ([`refresh`]), a copy changed
+//! here but not uploaded replaced too; and a copy saved is uploaded at once ([`auto_push`]), with
+//! no message asked for. Only a change made on GitHub since stops it, and is said.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -54,6 +59,13 @@ const ORIGINS: &str = "copies.json";
 
 /// Where the memos on copies are kept, in the copies' folder: the Android app keeps no `ui.json`.
 const MEMOS: &str = "memos.json";
+
+/// Where the order the group panel lists groups and files in is kept, in the copies' folder.
+const ORDERS: &str = "orders.json";
+
+/// How long the app is away (in the background, or not drawn) before the copies are brought up to
+/// date again as it comes back (seconds).
+const AWAY: u64 = 30;
 
 /// What an upload over a change made on GitHub comes back with ([`Step::Conflict`] says it).
 const CONFLICT: &str = "The file changed on GitHub.";
@@ -212,7 +224,7 @@ enum Job {
     File(Settings, String, Slot<Vec<u8>>),
 }
 
-/// Upload to GitHub, asked for the copy in front.
+/// Upload to GitHub, asked for the copy in front, or made as a copy is saved ([`auto_push`]).
 struct Upload {
     /// The copy's path on the device, and where it came from.
     copy: String,
@@ -220,6 +232,20 @@ struct Upload {
     /// The commit's message, as typed.
     message: String,
     step: Step,
+    /// Made as the copy was saved: no dialog while it goes, only a toast once it is through, and
+    /// the dialog if GitHub refuses it.
+    quiet: bool,
+}
+
+/// A copy brought up to date ([`refresh`]): its path on the device, where it came from, the blob
+/// GitHub has, the file as GitHub has it (`None`: the copy already is), and the copy's blob as it
+/// was read then (a copy written since, saved say, is left).
+struct Fresh {
+    copy: String,
+    origin: Origin,
+    sha: String,
+    bytes: Option<Vec<u8>>,
+    seen: Option<String>,
 }
 
 /// The GitHub window of the copy in front ([`sync_dialog`]): how it stands against GitHub, and
@@ -254,12 +280,12 @@ enum PanelStep {
     Failed(Fail),
 }
 
-/// Whether a copy's file differs from the blob it came from, as last worked out, and the file's
-/// size and time then: worked out again only when they change.
+/// A copy's file as git names it (its blob; `None`: it couldn't be read), as last worked out, and
+/// the file's size and time then: worked out again only when they change.
 struct Local {
     len: u64,
     modified: Option<std::time::SystemTime>,
-    changed: bool,
+    blob: Option<String>,
 }
 
 /// Where an upload is.
@@ -291,6 +317,9 @@ pub struct State {
     /// Copies may be changed, saved and uploaded: the window is wide (Samsung DeX, a tablet; the
     /// shell says). Otherwise they open read-only.
     pub editable: bool,
+    /// How long the app is away (in the background, or not drawn) before the copies are brought
+    /// up to date again as it comes back to the front (seconds; [`AWAY`]).
+    pub away: u64,
     /// The settings' form shows, with what is typed in it.
     editing: bool,
     draft: Settings,
@@ -318,10 +347,29 @@ pub struct State {
     /// failed, if it did.
     listed: u64,
     list_failed: Option<Fail>,
-    /// Whether each copy's file differs from the blob it came from ([`State::file_changed`]).
+    /// Each copy's file as git names it ([`State::blob_of`]).
     local: std::collections::HashMap<String, Local>,
-    /// The memos kept beside the copies were taken in ([`load_memos`]).
-    memos_loaded: bool,
+    /// The memos and the group panel's order kept beside the copies were taken in ([`load_kept`]).
+    kept_loaded: bool,
+    /// The listing is to be read as soon as nothing else is on its way: as the app starts and
+    /// comes back to the front.
+    list_due: bool,
+    /// The next listing read brings the copies up to date ([`refresh`]).
+    refresh_due: bool,
+    /// The copies being brought up to date.
+    refresh_job: Option<Slot<Vec<Fresh>>>,
+    /// When the app was last drawn (seconds since 1970): a frame after a long while is the app
+    /// come back to the front.
+    seen: u64,
+    /// The open copies' files as git names them, as the last frame had them: one whose file is
+    /// written since (saved; an editor's typing never shows as changes not saved, it is saved as it
+    /// is taken in) is uploaded if it is no longer as it came from GitHub ([`auto_push`]).
+    open_blobs: std::collections::HashMap<String, String>,
+    /// The copies saved, to upload one at a time ([`auto_push`]).
+    to_push: Vec<String>,
+    /// The copies saved here whose upload failed (no network, say; not refused for a change made
+    /// on GitHub): [`refresh`] sends them again rather than replace them.
+    unsent: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -341,6 +389,7 @@ impl State {
             browsing: false,
             changed: false,
             editable: false,
+            away: AWAY,
             tree: None,
             truncated: false,
             folder: String::new(),
@@ -355,7 +404,14 @@ impl State {
             listed: 0,
             list_failed: None,
             local: std::collections::HashMap::new(),
-            memos_loaded: false,
+            kept_loaded: false,
+            list_due: true,
+            refresh_due: true,
+            refresh_job: None,
+            seen: 0,
+            open_blobs: std::collections::HashMap::new(),
+            to_push: Vec::new(),
+            unsent: std::collections::HashSet::new(),
         }
     }
 
@@ -379,9 +435,11 @@ impl State {
         self.sync.is_some()
     }
 
-    /// Keeps `origin` as where the copy at `copy` came from.
+    /// Keeps `origin` as where the copy at `copy` came from (downloaded or uploaded: nothing of it
+    /// is left to send).
     fn set_origin(&mut self, copy: String, origin: Origin) {
         self.local.remove(&copy);
+        self.unsent.remove(&copy);
         self.origins.insert(copy, origin);
         self.keep_origins();
     }
@@ -398,21 +456,32 @@ impl State {
         }
     }
 
-    /// Whether the file of the copy at `copy` differs from the blob it came from: worked out
-    /// again only when the file's size or time changes.
+    /// Whether the copy at `copy` is to go up to GitHub or is on its way: saved and waiting, being
+    /// uploaded, or its upload failed.
+    fn going_up(&self, copy: &str) -> bool {
+        self.to_push.iter().any(|c| c == copy) || self.upload.as_ref().is_some_and(|u| u.copy == copy) || self.unsent.contains(copy)
+    }
+
+    /// Whether the file of the copy at `copy` differs from the blob it came from.
     fn file_changed(&mut self, copy: &str) -> bool {
-        let Some(origin) = self.origins.get(copy) else { return false };
+        let Some(sha) = self.origins.get(copy).map(|o| o.sha.clone()) else { return false };
+        self.blob_of(copy).is_some_and(|b| b != sha)
+    }
+
+    /// The file of the copy at `copy` as git names it (`None`: it can't be read): worked out again
+    /// only when the file's size or time changes.
+    fn blob_of(&mut self, copy: &str) -> Option<String> {
         let meta = std::fs::metadata(copy).ok();
         let (len, modified) = (meta.as_ref().map_or(0, |m| m.len()), meta.as_ref().and_then(|m| m.modified().ok()));
         if let Some(l) = self.local.get(copy)
             && l.len == len
             && l.modified == modified
         {
-            return l.changed;
+            return l.blob.clone();
         }
-        let changed = std::fs::read(copy).is_ok_and(|bytes| blob_sha(&bytes) != origin.sha);
-        self.local.insert(copy.to_string(), Local { len, modified, changed });
-        changed
+        let blob = std::fs::read(copy).ok().map(|bytes| blob_sha(&bytes));
+        self.local.insert(copy.to_string(), Local { len, modified, blob: blob.clone() });
+        blob
     }
 
     /// The listing's entry of the file `path` gets the blob `sha` and `size` (one just downloaded
@@ -437,6 +506,7 @@ impl State {
 
     /// Reads the repository's list of files again, on a thread.
     fn list(&mut self, ctx: &egui::Context) {
+        self.list_due = false;
         let slot: Slot<(Vec<Entry>, bool)> = Arc::default();
         let (url, token) = (tree_url(&self.api, &self.settings), self.settings.token.clone());
         let fetch = move || get(&url, &token, "application/vnd.github+json", TREE_MAX).and_then(|body| parse_tree(&body));
@@ -697,16 +767,34 @@ fn put(_url: &str, _token: &str, _body: &Json) -> Result<Vec<u8>, Fail> {
     Err(Fail::new("This build reads no repository.", ""))
 }
 
-/// Each frame: what the threads brought is taken in (a file asked for from the group panel or by
-/// Upload's dialog comes while the page isn't shown), and the copies open are made writable on a
-/// wide window, or read-only on a narrow one ([`sync_read_only`]).
+/// Each frame: the listing read as the app starts or comes back to the front, what the threads
+/// brought taken in (a file asked for from the group panel or by Upload's dialog comes while the
+/// page isn't shown), a copy saved uploaded ([`auto_push`]), and the copies open made writable on
+/// a wide window, or read-only on a narrow one ([`sync_read_only`]).
 pub(crate) fn tick(app: &mut SheetApp, ctx: &egui::Context) {
     if app.github.is_none() {
         return;
     }
-    load_memos(app);
+    load_kept(app);
+    if let Some(st) = app.github.as_mut() {
+        // Drawn again after a while: back to the front (Android draws nothing while the app is in
+        // the background: its window is gone, and the focus it gives back comes before the new
+        // one, so egui never hears of it), or looked at again after long. GitHub is read again,
+        // and the copies brought up to date.
+        let now = now();
+        if st.seen > 0 && now.saturating_sub(st.seen) >= st.away {
+            st.list_due = true;
+            st.refresh_due = true;
+        }
+        st.seen = now;
+        if st.list_due && st.job.is_none() && st.settings.ready() && !st.editing {
+            st.list(ctx);
+        }
+    }
     poll(app, ctx);
+    poll_refresh(app, ctx);
     poll_upload(app, ctx);
+    auto_push(app, ctx);
     sync_read_only(app);
 }
 
@@ -723,14 +811,44 @@ pub(crate) fn keep_memos(app: &SheetApp) {
     }
 }
 
-/// Takes in the memos kept in the copies' folder ([`keep_memos`]), once a run: those the settings
-/// don't have yet.
-fn load_memos(app: &mut SheetApp) {
+/// The order the group panel lists groups and files in, as kept in [`ORDERS`].
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Orders {
+    #[serde(deserialize_with = "crate::groups::lenient")]
+    groups: crate::groups::GroupOrder,
+    #[serde(deserialize_with = "crate::groups::lenient")]
+    files: crate::groups::FileOrder,
+}
+
+/// Keeps the order the group panel lists groups and files in (its Sort menu's) in the copies'
+/// folder, as the desktop keeps it in `ui.json`.
+pub(crate) fn keep_orders(app: &SheetApp) {
+    let Some(st) = app.github.as_ref() else { return };
+    let orders = Orders { groups: crate::groups::group_order(app), files: crate::groups::file_order(app) };
+    let written = serde_json::to_vec_pretty(&orders)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| std::fs::create_dir_all(&st.cache).and_then(|()| std::fs::write(st.cache.join(ORDERS), bytes)).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        log::warn!("{ORDERS}: {e}");
+    }
+}
+
+/// Takes in what is kept in the copies' folder, once a run: the memos ([`keep_memos`]) the
+/// settings don't have yet, and the group panel's order ([`keep_orders`]).
+fn load_kept(app: &mut SheetApp) {
     let Some(st) = app.github.as_mut() else { return };
-    if std::mem::replace(&mut st.memos_loaded, true) {
+    if std::mem::replace(&mut st.kept_loaded, true) {
         return;
     }
-    let Ok(bytes) = std::fs::read(st.cache.join(MEMOS)) else { return };
+    let cache = st.cache.clone();
+    if let Ok(bytes) = std::fs::read(cache.join(ORDERS)) {
+        match serde_json::from_slice::<Orders>(&bytes) {
+            Ok(o) => (app.ui.group_order, app.ui.file_order) = (o.groups, o.files),
+            Err(e) => log::warn!("{ORDERS}: {e}"),
+        }
+    }
+    let Ok(bytes) = std::fs::read(cache.join(MEMOS)) else { return };
     match serde_json::from_slice::<Vec<crate::memos::DocMemo>>(&bytes) {
         Ok(kept) => {
             for m in kept {
@@ -796,6 +914,7 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
     // asked for, that window.
     let again = st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Fetching));
     let pulled = st.sync.as_ref().is_some_and(|s| matches!(s.step, PanelStep::Fetching));
+    let mut freshen = false;
     match done {
         Done::Tree(Ok((tree, cut))) => {
             // The folder shown stays, if it still is one.
@@ -807,6 +926,7 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
             st.truncated = cut;
             st.listed = now();
             st.list_failed = None;
+            freshen = std::mem::take(&mut st.refresh_due);
             if projects.is_empty() {
                 take_projects(app, &[]);
             } else {
@@ -839,6 +959,132 @@ fn poll(app: &mut SheetApp, ctx: &egui::Context) {
             downloaded(app, &place, &path, &bytes);
         }
     }
+    if freshen {
+        refresh(app, ctx);
+    }
+}
+
+/// Brings the copies of the repository's files up to date where the listing just read says GitHub
+/// has them otherwise: as the app starts and comes back to the front ([`State::refresh_due`]).
+/// GitHub's version wins, over a copy changed here but not uploaded too (what is changed here goes
+/// up as it is saved, [`auto_push`]); a copy open with changes not saved yet, or saved and waiting
+/// to go up or on its way, is left, and one whose upload failed is sent again instead
+/// ([`State::unsent`]). The files come on a thread, each copy read there to see whether it already
+/// is as GitHub has it.
+fn refresh(app: &mut SheetApp, ctx: &egui::Context) {
+    if let Some(st) = app.github.as_mut() {
+        let again: Vec<String> = st.unsent.iter().filter(|c| !st.to_push.contains(c)).cloned().collect();
+        st.to_push.extend(again);
+    }
+    let Some(st) = app.github.as_ref() else { return };
+    let Some(tree) = st.tree.as_ref() else { return };
+    let stale: Vec<(String, Origin, String)> = st
+        .origins
+        .iter()
+        .filter(|(copy, o)| o.of(&st.settings) && !unsaved(app, copy) && !st.going_up(copy))
+        .filter_map(|(copy, o)| {
+            let e = tree.iter().find(|e| !e.dir && e.path == o.path && !e.sha.is_empty())?;
+            Some((copy.clone(), o.clone(), e.sha.clone()))
+        })
+        .collect();
+    if stale.is_empty() || st.refresh_job.is_some() {
+        return;
+    }
+    let (api, token) = (st.api.clone(), st.settings.token.clone());
+    let slot: Slot<Vec<Fresh>> = Arc::default();
+    let fetch = move || {
+        Ok(stale
+            .into_iter()
+            .filter_map(|(copy, origin, sha)| {
+                let seen = std::fs::read(&copy).ok().map(|b| blob_sha(&b));
+                if seen.as_deref() == Some(sha.as_str()) {
+                    // As GitHub has it (uploaded as the app last went away, say): only where it
+                    // came from moves on.
+                    return (origin.sha != sha).then_some(Fresh { copy, origin, sha, bytes: None, seen });
+                }
+                match get(&file_url(&api, &origin.place(), &origin.path), &token, "application/vnd.github.raw+json", FILE_MAX) {
+                    Ok(bytes) => Some(Fresh { copy, origin, sha: blob_sha(&bytes), bytes: Some(bytes), seen }),
+                    Err(e) => {
+                        log::warn!("{}: {} {}", origin.path, e.sentence, e.detail);
+                        None
+                    }
+                }
+            })
+            .collect())
+    };
+    let Some(st) = app.github.as_mut() else { return };
+    match spawn(slot.clone(), ctx.clone(), fetch) {
+        Ok(()) => st.refresh_job = Some(slot),
+        Err(e) => log::warn!("{} {}", e.sentence, e.detail),
+    }
+}
+
+/// Takes what [`refresh`] brought: each copy written as GitHub has it and shown so where it is open
+/// ([`show_again`]), and a toast says what came. A copy changed meanwhile (not saved, saved, or
+/// going up) stays.
+fn poll_refresh(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(st) = app.github.as_mut() else { return };
+    let Some(slot) = st.refresh_job.as_ref() else { return };
+    let Some(done) = taken(slot) else {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        return;
+    };
+    st.refresh_job = None;
+    let Ok(fresh) = done else { return };
+    let mut came = Vec::new();
+    for f in fresh {
+        let going = app.github.as_ref().is_none_or(|st| st.going_up(&f.copy));
+        if unsaved(app, &f.copy) || going || std::fs::read(&f.copy).ok().map(|b| blob_sha(&b)) != f.seen {
+            continue;
+        }
+        if let Some(bytes) = &f.bytes {
+            let path = Path::new(&f.copy);
+            if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, bytes)) {
+                log::warn!("{}: {e}", f.copy);
+                continue;
+            }
+        }
+        let Some(st) = app.github.as_mut() else { return };
+        let mut origin = f.origin;
+        origin.sha = f.sha;
+        if f.bytes.is_some() {
+            origin.fetched = now();
+            came.push(origin.name().to_string());
+        }
+        st.set_origin(f.copy.clone(), origin);
+        if f.bytes.is_some() {
+            show_again(app, &f.copy);
+        }
+    }
+    let lang = app.ui.language;
+    let said = match came.as_slice() {
+        [] => return,
+        [name] => lang.tr("Downloaded {name} from GitHub.").replace("{name}", name),
+        _ => lang.tr("Brought {n} files up to date from GitHub.").replace("{n}", &came.len().to_string()),
+    };
+    app.toast = Some((said, crate::now_ms()));
+}
+
+/// Shows the copy at `copy` as its file now is, where it is open: a text file read again in its
+/// tab, another closed and opened again (the file in front stays in front).
+fn show_again(app: &mut SheetApp, copy: &str) {
+    let Some(d) = app.session.documents().iter().find(|d| d.path.as_deref() == Some(copy)) else { return };
+    let uid = d.uid;
+    if d.is_text_file() && !(d.is_pdf() || d.is_word() || d.is_hwp() || d.is_image() || d.is_web() || d.is_slides()) {
+        if let Err(e) = app.run("file.reload", json!({"document": uid})) {
+            log::warn!("{copy}: {e}");
+        }
+        return;
+    }
+    let front = app.session.active_window();
+    let windows: Vec<u64> = app.session.windows().iter().filter(|w| w.doc_uid == uid).map(|w| w.id).collect();
+    for w in &windows {
+        let _ = app.run("window.close", json!({"window": w, "force": true}));
+    }
+    app.open_path(copy);
+    if let Some(front) = front.filter(|w| !windows.contains(w)) {
+        let _ = app.run("window.activate", json!({"window": front}));
+    }
 }
 
 /// The file `path` of the repository `place` came: its copy written and opened over an older one,
@@ -848,9 +1094,8 @@ fn downloaded(app: &mut SheetApp, place: &Settings, path: &str, bytes: &[u8]) {
     let Some(st) = app.github.as_ref() else { return };
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     let copy = copy_path(&st.cache, place, path).map(|c| c.to_string_lossy().into_owned());
-    let unsaved = |c: &str| app.session.documents().iter().any(|d| d.path.as_deref() == Some(c) && d.is_dirty());
     let as_it_is = copy.as_deref().is_some_and(|c| {
-        app.session.documents().iter().any(|d| d.path.as_deref() == Some(c)) && !unsaved(c) && std::fs::read(c).is_ok_and(|b| b == bytes)
+        app.session.documents().iter().any(|d| d.path.as_deref() == Some(c)) && !unsaved(app, c) && std::fs::read(c).is_ok_and(|b| b == bytes)
     });
     match copy {
         Some(copy) if as_it_is => {
@@ -982,8 +1227,12 @@ fn poll_upload(app: &mut SheetApp, ctx: &egui::Context) {
             st.set_origin(copy, origin);
             app.toast = Some((app.ui.language.tr("Uploaded {name} to GitHub.").replace("{name}", &name), crate::now_ms()));
         }
-        Err(e) if e.sentence == CONFLICT => up.step = Step::Conflict,
-        Err(e) => up.step = Step::Failed(e),
+        Err(e) if e.sentence == CONFLICT => (up.step, up.quiet) = (Step::Conflict, false),
+        Err(e) => {
+            // Sent again as the app comes back, rather than replaced by GitHub's version.
+            st.unsent.insert(up.copy.clone());
+            (up.step, up.quiet) = (Step::Failed(e), false);
+        }
     }
 }
 
@@ -1053,8 +1302,14 @@ fn open_here(app: &mut SheetApp, copy: &str) {
 /// Whether the copy at `copy` holds changes not uploaded: its document's, not saved, or its
 /// file's, not as GitHub had it.
 fn changed_here(app: &mut SheetApp, copy: &str) -> bool {
-    let unsaved = app.session.documents().iter().any(|d| d.path.as_deref() == Some(copy) && d.is_dirty());
-    unsaved || app.github.as_mut().is_some_and(|st| st.file_changed(copy))
+    unsaved(app, copy) || app.github.as_mut().is_some_and(|st| st.file_changed(copy))
+}
+
+/// Whether the copy at `copy` is open with changes not saved: its document's, or typing an editor
+/// holds that the document hasn't taken in yet.
+fn unsaved(app: &SheetApp, copy: &str) -> bool {
+    let typing = |uid: u64| app.doc_view.draft.as_ref().is_some_and(|dr| dr.uid == uid && dr.is_dirty());
+    app.session.documents().iter().filter(|d| d.path.as_deref() == Some(copy)).any(|d| d.is_dirty() || typing(d.uid))
 }
 
 /// A file of the list tapped: downloaded and opened, unless its copy holds changes not uploaded
@@ -1083,7 +1338,8 @@ pub fn can_upload(app: &SheetApp) -> bool {
 
 /// Upload to GitHub, for the copy in front: its dialog asks for the commit's message.
 pub fn ask_upload(app: &mut SheetApp) {
-    if !can_upload(app) {
+    // One upload at a time: one made as the copy was saved goes on.
+    if !can_upload(app) || app.github.as_ref().is_some_and(|st| st.upload.is_some()) {
         return;
     }
     let lang = app.ui.language;
@@ -1091,7 +1347,66 @@ pub fn ask_upload(app: &mut SheetApp) {
     let Some(st) = app.github.as_mut() else { return };
     let Some(origin) = st.origins.get(&copy).cloned() else { return };
     let message = lang.tr("Update {name}").replace("{name}", origin.name());
-    st.upload = Some(Upload { copy, origin, message, step: Step::Asking });
+    st.upload = Some(Upload { copy, origin, message, step: Step::Asking, quiet: false });
+}
+
+/// Uploads a copy as it is saved, with no message asked for (`Update plan.md`): one at a time, each
+/// once the one before is through. A copy open (or closed this frame, saved as it closed) whose
+/// file was written since the frame before goes if it is no longer as it came from GitHub: the file
+/// is watched, not the document, whose changes an editor saves as it takes them in. While it goes
+/// only the title bar's GitHub button says so; GitHub's refusal (a change made there since) or a
+/// failure shows Upload's dialog.
+fn auto_push(app: &mut SheetApp, ctx: &egui::Context) {
+    let Some(st) = app.github.as_ref() else { return };
+    let open: Vec<String> = app.session.documents().iter().filter_map(|d| d.path.clone()).filter(|p| st.origins.contains_key(p)).collect();
+    let lang = app.ui.language;
+    let Some(st) = app.github.as_mut() else { return };
+    let before = std::mem::take(&mut st.open_blobs);
+    let mut now = std::collections::HashMap::new();
+    for copy in open {
+        if let Some(blob) = st.blob_of(&copy) {
+            now.insert(copy, blob);
+        }
+    }
+    for (copy, was) in &before {
+        let is = match now.get(copy) {
+            Some(b) => Some(b.clone()),
+            None => st.blob_of(copy),
+        };
+        // A copy downloaded over is as GitHub has it: nothing to send.
+        let from = st.origins.get(copy).map(|o| o.sha.as_str());
+        if let Some(is) = is
+            && is != *was
+            && from != Some(is.as_str())
+            && !st.to_push.contains(copy)
+        {
+            st.to_push.push(copy.clone());
+        }
+    }
+    st.open_blobs = now;
+    if st.upload.is_some() || st.to_push.is_empty() {
+        return;
+    }
+    let copy = st.to_push.remove(0);
+    let Some(origin) = st.origins.get(&copy).cloned() else { return };
+    if !st.file_changed(&copy) {
+        return;
+    }
+    let message = lang.tr("Update {name}").replace("{name}", origin.name());
+    let step = sending(app, &copy, &origin, message.clone(), ctx);
+    let Some(st) = app.github.as_mut() else { return };
+    match step {
+        Step::Same => {
+            st.unsent.remove(&copy);
+        }
+        step => {
+            if matches!(step, Step::Failed(_)) {
+                st.unsent.insert(copy.clone());
+            }
+            let quiet = matches!(step, Step::Sending(_));
+            st.upload = Some(Upload { copy, origin, message, step, quiet });
+        }
+    }
 }
 
 /// The file in front, when it is a copy of a repository's file: its path on the device.
@@ -1183,7 +1498,9 @@ enum Asked {
 fn sync_dialog(app: &mut SheetApp, ctx: &egui::Context) {
     let Some(copy) = app.github.as_ref().and_then(|st| st.sync.as_ref()).map(|p| p.copy.clone()) else { return };
     let changed = changed_here(app, &copy);
+    // Not while another upload (one made as a copy was saved) goes.
     let may_upload = can_upload(app) && front_copy(app).as_deref() == Some(copy.as_str());
+    let up_busy = app.github.as_ref().is_some_and(|st| st.upload.is_some());
     let lang = app.ui.language;
     let Some(st) = app.github.as_mut() else { return };
     let Some(origin) = st.origins.get(&copy).cloned() else {
@@ -1260,7 +1577,7 @@ fn sync_dialog(app: &mut SheetApp, ctx: &egui::Context) {
                 let mut buttons =
                     vec![if remote == Remote::Newer { DialogButton::confirm("Download again") } else { DialogButton::neutral("Download again") }];
                 if may_upload {
-                    buttons.push(DialogButton::neutral("Upload to GitHub").enabled(changed));
+                    buttons.push(DialogButton::neutral("Upload to GitHub").enabled(changed && !up_busy));
                 }
                 buttons.push(DialogButton::neutral("Close"));
                 match dialog_buttons(ui, &buttons) {
@@ -1322,20 +1639,29 @@ fn sync_dialog(app: &mut SheetApp, ctx: &egui::Context) {
 fn send(app: &mut SheetApp, ctx: &egui::Context) {
     let Some(up) = app.github.as_ref().and_then(|st| st.upload.as_ref()) else { return };
     let (copy, origin, message) = (up.copy.clone(), up.origin.clone(), up.message.trim().to_string());
-    let step = sending(app, &copy, &origin, message, ctx);
+    // The file is what goes: what isn't saved is saved first (and goes with this upload, not after
+    // it as a save does, [`auto_push`]).
+    let step = if app.session.active().is_some_and(|d| d.path.as_deref() == Some(copy.as_str()) && d.is_dirty())
+        && let Err(e) = app.run("file.save", json!({}))
+    {
+        Step::Failed(Fail::new("The copy couldn't be saved ({detail}).", crate::clean_error(&e)))
+    } else {
+        // Saved for this upload: not queued again as a save ([`auto_push`]).
+        if let Some(st) = app.github.as_mut()
+            && let Some(blob) = st.blob_of(&copy)
+        {
+            st.open_blobs.insert(copy.clone(), blob);
+        }
+        sending(app, &copy, &origin, message, ctx)
+    };
     if let Some(up) = app.github.as_mut().and_then(|st| st.upload.as_mut()) {
         up.step = step;
     }
 }
 
-/// Where an upload of the copy at `copy` goes once started ([`send`]).
+/// Where an upload of the copy at `copy` (its file as saved) goes once started ([`send`],
+/// [`auto_push`]).
 fn sending(app: &mut SheetApp, copy: &str, origin: &Origin, message: String, ctx: &egui::Context) -> Step {
-    // The file is what goes: what isn't saved is saved first.
-    if app.session.active().is_some_and(|d| d.path.as_deref() == Some(copy) && d.is_dirty())
-        && let Err(e) = app.run("file.save", json!({}))
-    {
-        return Step::Failed(Fail::new("The copy couldn't be saved ({detail}).", crate::clean_error(&e)));
-    }
     let bytes = match std::fs::read(copy) {
         Ok(b) => b,
         Err(e) => return Step::Failed(Fail::new("The copy couldn't be read ({detail}).", e.to_string())),
@@ -1378,7 +1704,7 @@ fn upload_dialog(app: &mut SheetApp, ctx: &egui::Context) {
     let lang = app.ui.language;
     let unsaved = app.session.active().is_some_and(|d| d.is_dirty());
     let Some(st) = app.github.as_mut() else { return };
-    let Some(up) = st.upload.as_mut() else { return };
+    let Some(up) = st.upload.as_mut().filter(|u| !u.quiet) else { return };
     let t = Tokens::get(ctx);
     let mut pressed = None;
     let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 400.0);
@@ -1465,11 +1791,14 @@ pub(crate) fn back_to_files(app: &mut SheetApp) -> bool {
     let memos = crate::panes::memos_shown(app) && crate::panes::memo_allowed(app);
     match app.github.as_mut() {
         // An upload on its way stays, its dialog with it: back does nothing meanwhile.
-        Some(st) if st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Sending(_))) => true,
-        // GitHub's window or the upload's dialog closes first (a download goes on).
-        Some(st) if st.sync.is_some() || st.upload.is_some() => {
+        Some(st) if st.upload.as_ref().is_some_and(|u| !u.quiet && matches!(u.step, Step::Sending(_))) => true,
+        // GitHub's window or the upload's dialog closes first (a download goes on, and so does
+        // an upload made as a copy was saved, which shows none).
+        Some(st) if st.sync.is_some() || st.upload.as_ref().is_some_and(|u| !u.quiet) => {
             st.sync = None;
-            st.upload = None;
+            if st.upload.as_ref().is_some_and(|u| !u.quiet) {
+                st.upload = None;
+            }
             true
         }
         // Then the memo panel.
@@ -1921,6 +2250,9 @@ mod tests {
         assert!(st.file_changed(&copy), "a new size");
         st.set_origin(copy.clone(), Origin::new(&settings(), "x.md", blob_sha(b"one and two")));
         assert!(!st.file_changed(&copy), "uploaded: as GitHub has it again");
+        assert_eq!(st.blob_of(&copy), Some(blob_sha(b"one and two")));
+        let _ = std::fs::remove_file(&copy);
+        assert_eq!(st.blob_of(&copy), None, "gone");
         let _ = std::fs::remove_dir_all(&cache);
     }
 

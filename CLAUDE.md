@@ -95,7 +95,11 @@ and installed with `pwsh scripts/android.ps1`; the install guide is `docs/ANDROI
   window the copy is read-only (`DocState::read_only`: never dirty; `writable` refuses saves,
   exports and prints); on a wide one (`State::editable`, set by the shell) it is saved, and Upload
   to GitHub (`github::ask_upload`) PUTs it to `contents` over the blob downloaded, one commit per
-  file. A 409/422 (changed on GitHub) is never overwritten: download again or keep the copy.
+  file; a save uploads it at once with no message asked (`github::auto_push`). A 409/422 (changed
+  on GitHub) is never overwritten: download again or keep the copy. GitHub's version wins: as the
+  app starts and comes back to the front, every copy GitHub has otherwise is downloaded again
+  over it (`github::refresh`). The app's group panel has no order of the user's own and nothing
+  drags in it (`groups::fixed_order`).
   Certificates: Mozilla's built in on Android (`RootCerts::WebPki`), the platform verifier elsewhere.
   A repository's `.monun` projects come with the listing into the copies' top (`github::copy_root`),
   which becomes the working root; while one is in use (`github::repo_project`) it is only read: the

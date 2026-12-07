@@ -115,7 +115,7 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// [`UiState::group_order`]: crate::UiState::group_order
 pub fn ordered(app: &SheetApp) -> Vec<FileGroup> {
     let mut groups = app.ui.groups.clone();
-    match app.ui.group_order {
+    match group_order(app) {
         GroupOrder::Custom => {}
         GroupOrder::Name => groups.sort_by(|a, b| natural_cmp(&a.name, &b.name)),
         GroupOrder::Recent => {
@@ -124,6 +124,31 @@ pub fn ordered(app: &SheetApp) -> Vec<FileGroup> {
         }
     }
     groups
+}
+
+/// Whether the groups and files are listed only in a fixed order, by name, type or use, never in
+/// one of the user's own: in the Android app ([`SheetApp::github`]), where a finger scrolling the
+/// panel would drag a row to another place. Nothing there drags.
+pub(crate) fn fixed_order(app: &SheetApp) -> bool {
+    app.github.is_some()
+}
+
+/// The order the groups are listed in: by name where only a fixed order is ([`fixed_order`]) and
+/// Your Own Order is set.
+pub(crate) fn group_order(app: &SheetApp) -> GroupOrder {
+    match app.ui.group_order {
+        GroupOrder::Custom if fixed_order(app) => GroupOrder::Name,
+        order => order,
+    }
+}
+
+/// The order a group's files are listed in: by name where only a fixed order is ([`fixed_order`])
+/// and Your Own Order is set.
+pub(crate) fn file_order(app: &SheetApp) -> FileOrder {
+    match app.ui.file_order {
+        FileOrder::Tabs if fixed_order(app) => FileOrder::Name,
+        order => order,
+    }
 }
 
 /// A path's file name.
@@ -692,27 +717,43 @@ fn fold_id(name: &str) -> egui::Id {
 }
 
 /// The group panel's Sort menu (the ↕ in its title strip): the order of the groups, and of each
-/// group's files.
+/// group's files. Where only a fixed order is ([`fixed_order`]), Your Own Order isn't offered and
+/// the order chosen is kept in the app's storage ([`crate::github::keep_orders`]).
 pub(crate) fn sort_menu(app: &mut SheetApp, ui: &mut Ui) {
     let lang = app.ui.language;
+    let fixed = fixed_order(app);
+    let (groups, files) = (group_order(app), file_order(app));
     ui.set_min_width(220.0);
     ui.label(egui::RichText::new(lang.tr("Order of groups")).strong());
+    let mut chosen = false;
     for (order, label) in [(GroupOrder::Custom, "Your own order"), (GroupOrder::Name, "By name"), (GroupOrder::Recent, "Most recently used first")] {
-        if ui.radio(app.ui.group_order == order, lang.tr(label)).clicked() {
+        if fixed && order == GroupOrder::Custom {
+            continue;
+        }
+        if ui.radio(groups == order, lang.tr(label)).clicked() {
             app.ui.group_order = order;
-            ui.close();
+            chosen = true;
         }
     }
     ui.separator();
     ui.label(egui::RichText::new(lang.tr("Order of files")).strong());
     for (order, label) in [(FileOrder::Tabs, "Your own order"), (FileOrder::Name, "By name"), (FileOrder::Kind, "By type")] {
-        if ui.radio(app.ui.file_order == order, lang.tr(label)).clicked() {
+        if fixed && order == FileOrder::Tabs {
+            continue;
+        }
+        if ui.radio(files == order, lang.tr(label)).clicked() {
             app.ui.file_order = order;
-            ui.close();
+            chosen = true;
         }
     }
-    ui.separator();
-    ui.label(egui::RichText::new(lang.tr("In your own order, drag a group or a file to move it.")).small().weak());
+    if !fixed {
+        ui.separator();
+        ui.label(egui::RichText::new(lang.tr("In your own order, drag a group or a file to move it.")).small().weak());
+    }
+    if chosen {
+        crate::github::keep_orders(app);
+        ui.close();
+    }
 }
 
 /// A file of the group in use as the group panel and the title bar's file list show it: an open
@@ -755,7 +796,7 @@ pub fn open_files_listed(app: &SheetApp) -> Vec<OpenFile> {
     let kind = |f: &OpenFile| {
         std::path::Path::new(f.path.as_deref().unwrap_or(&f.title)).extension().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_lowercase()
     };
-    match app.ui.file_order {
+    match file_order(app) {
         FileOrder::Tabs => {}
         FileOrder::Name => rows.sort_by(|a, b| natural_cmp(&a.title, &b.title)),
         FileOrder::Kind => rows.sort_by(|a, b| kind(a).cmp(&kind(b)).then_with(|| natural_cmp(&a.title, &b.title))),
@@ -773,6 +814,8 @@ struct Rows<'a> {
     /// The groups are a repository's project's ([`crate::github::repo_project`]): only read, so
     /// nothing is offered that would change them (renaming, folders, moving files, taking one out).
     fixed: bool,
+    /// Nothing drags ([`fixed_order`]): a finger's drag scrolls the panel.
+    still: bool,
 }
 
 /// How far a folder's rows stand in from those of the folder (or group) it sits in.
@@ -789,7 +832,8 @@ fn file_row(
     (end, depth): (f32, usize),
 ) -> (Rect, egui::Response) {
     let t = rows.t;
-    let (r, resp) = ui.allocate_exact_size(vec2(rows.width, 24.0), Sense::click_and_drag());
+    let sense = if rows.still { Sense::click() } else { Sense::click_and_drag() };
+    let (r, resp) = ui.allocate_exact_size(vec2(rows.width, 24.0), sense);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, front || picked, label));
     if picked {
         ui.painter().rect_filled(r, 4.0, t.accent_soft);
@@ -889,14 +933,18 @@ fn items_kept(g: &FileGroup, files: &[String], order: FileOrder) -> Vec<Item> {
 }
 
 /// A group's rows: of the group in use its windows (and, a repository's project's, its files not
-/// open after them), else the files it keeps. On Android a file kept that the repository doesn't
+/// open with them, all in the order chosen), else the files it keeps. On Android a file kept that the repository doesn't
 /// have is marked so.
 fn items_of(app: &SheetApp, g: &FileGroup, (on, fixed): (bool, bool), listed: &[OpenFile]) -> Vec<Item> {
-    let order = app.ui.file_order;
+    let order = file_order(app);
     let mut items = if on { items_in_use(app, g, listed) } else { items_kept(g, &g.files, order) };
     if on && fixed {
         let rest: Vec<String> = g.files.iter().filter(|f| !listed.iter().any(|o| o.path.as_ref() == Some(*f))).cloned().collect();
         items.extend(items_kept(g, &rest, order));
+        // One list in the order chosen: a file doesn't move up as it is opened.
+        let key = |it: &Item| it.file.path.clone().unwrap_or_else(|| it.title.clone());
+        let sorted = ordered_files(&items.iter().map(key).collect::<Vec<_>>(), order);
+        items.sort_by_key(|it| sorted.iter().position(|p| *p == key(it)));
     }
     if app.github.is_some() {
         for it in items.iter_mut().filter(|it| it.file.window.is_none()) {
@@ -1407,7 +1455,7 @@ fn group_row(
     rows: &Rows,
 ) -> (Rect, egui::Response, Option<PanelAction>) {
     let (t, lang) = (rows.t, rows.lang);
-    let own_order = app.ui.group_order == GroupOrder::Custom;
+    let own_order = group_order(app) == GroupOrder::Custom;
     let mut action = None;
     let sense = if own_order { Sense::click_and_drag() } else { Sense::click() };
     let (r, resp) = ui.allocate_exact_size(vec2(rows.width, 28.0), sense);
@@ -1519,9 +1567,9 @@ pub(crate) fn panel(app: &mut SheetApp, ui: &mut Ui) {
     }
     let mut picks = std::mem::take(&mut app.group_picks);
     let listed = open_files_listed(app);
-    let order = app.ui.file_order;
+    let order = file_order(app);
     let fixed = crate::github::repo_project(app);
-    let rows = Rows { t: &t, lang, width: ui.available_width(), order, fixed };
+    let rows = Rows { t: &t, lang, width: ui.available_width(), order, fixed, still: fixed_order(app) };
     let mut action = None;
     // The groups' rows as drawn, and the one being dragged or let go (Your Own Order).
     let mut group_rects: Vec<(String, Rect)> = Vec::new();

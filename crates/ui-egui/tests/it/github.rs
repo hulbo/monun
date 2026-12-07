@@ -1,7 +1,8 @@
 //! A GitHub repository's files read in the start page's place (the Android app's): listed by
 //! folder, a file tapped copied to the device and opened, read-only on a phone's narrow screen; on
-//! a wide window changed, saved and uploaded back as one commit, never over a change made on
-//! GitHub since it was downloaded.
+//! a wide window changed, saved and uploaded back as one commit (at once as it is saved), never
+//! over a change made on GitHub since it was downloaded; the copies brought up to date as the app
+//! starts and comes back to the front.
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -212,6 +213,8 @@ fn a_repositorys_files_are_listed_and_one_opens_read_only_on_a_phone() {
     h.run_steps(2);
     let d = h.state().session.active().unwrap();
     assert!(d.read_only && !d.is_dirty());
+    // A Markdown file shows as wide as the page (its tables too) until set otherwise.
+    assert!(d.wb.sheet(0).and_then(|sh| sh.document.as_ref()).is_some_and(|doc| doc.fit_width), "Fit Width");
     let copy = plan_copy(&cache);
     assert_eq!(d.path.as_deref(), Some(copy.to_string_lossy().as_ref()));
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), PLAN);
@@ -445,6 +448,9 @@ fn a_repositorys_project_shows_its_groups_and_a_file_it_lacks_cant_be_picked() {
     let g = h.state().ui.groups.iter().find(|g| g.name == "Plans").unwrap();
     assert_eq!(g.files.len(), 3, "{:?}", g.files);
     assert!(h.get_by_label("gone.xlsx").accesskit_node().is_disabled(), "still listed, still dimmed");
+    // Listed by name all the same: the file opened doesn't move up.
+    let at = |name: &str| h.get_by_label(name).rect().min.y;
+    assert!(at("gone.xlsx") < at("local.sql") && at("local.sql") < at("plan.md"), "by name");
     // Nothing was asked for the files the repository lacks, and its project was never rewritten.
     let asked: Vec<String> = got.try_iter().map(|r| r.line).collect();
     assert!(!asked.iter().any(|l| l.contains("gone.xlsx") || l.contains("local.sql")), "{asked:?}");
@@ -725,5 +731,204 @@ fn memos_on_a_copy_are_kept_on_the_device_and_listed_from_the_paragraph_on_a_pho
     again.run_steps(2);
     assert!(!again.state().session.comments_pane, "back closed the panel");
     assert_eq!(again.state().session.active().unwrap().uid, uid);
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn copies_are_brought_up_to_date_from_github_as_the_app_starts_and_comes_back() {
+    let cache = cache("refresh");
+    let plan = Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
+    let (port, _got) = changing_notes(plan.clone(), Arc::default());
+    let mut h = harness(port, &cache, false);
+    open_plan(&mut h);
+    drop(h);
+    // Changed here and never uploaded, and changed on GitHub meanwhile.
+    let copy = plan_copy(&cache);
+    std::fs::write(&copy, "# Plan\n\nChanged here.\n").unwrap();
+    let theirs = "# Plan\n\nStep one, changed on GitHub.\n";
+    *plan.lock().unwrap() = theirs.as_bytes().to_vec();
+    // The app started again: GitHub's version replaces the copy, with nothing asked.
+    let mut h = harness(port, &cache, false);
+    until(&mut h, "GitHub's version", |_| std::fs::read_to_string(&copy).is_ok_and(|t| t == theirs));
+    h.run_steps(2);
+    assert!(h.state().toast.as_ref().is_some_and(|(t, _)| t == "Downloaded plan.md from GitHub."), "{:?}", h.state().toast);
+    let path = copy.to_string_lossy().into_owned();
+    assert_eq!(h.state().github.as_ref().unwrap().origin(&path).unwrap().sha, blob_sha(theirs.as_bytes()));
+    // Opened, it is GitHub's: the copy has no changes of its own to ask about.
+    open_plan(&mut h);
+    assert_eq!(text(&h), theirs);
+    // Changed on GitHub again while the app was away: as it comes back to the front, the file open
+    // shows it.
+    let again = "# Plan\n\nStep three.\n";
+    *plan.lock().unwrap() = again.as_bytes().to_vec();
+    // Nothing drawn for a while (as Android draws nothing in the background), then a frame.
+    h.state_mut().github.as_mut().unwrap().away = 1;
+    std::thread::sleep(Duration::from_millis(1100));
+    until(&mut h, "shown as GitHub has it", |h| text(h) == again);
+    let d = h.state().session.active().unwrap();
+    assert!(d.read_only && !d.is_dirty(), "still a copy to read");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), again);
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn a_copy_saved_on_a_wide_window_is_uploaded_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let cache = cache("push");
+    let refuse = Arc::new(AtomicBool::new(false));
+    let no = refuse.clone();
+    let (port, got) = notes(Arc::new(Mutex::new(PLAN.as_bytes().to_vec())), move |got| {
+        if no.load(SeqCst) { ("409 Conflict", br#"{"message":"docs/plan.md does not match"}"#.to_vec()) } else { ("200 OK", written(got)) }
+    });
+    let mut h = harness(port, &cache, true);
+    open_plan(&mut h);
+    h.state_mut().run("doc.setText", json!({"text": "# Plan\n\nStep two.\n"})).unwrap();
+    h.run_steps(2);
+    let _ = requests(&got);
+    // Saved: uploaded with nothing asked, a toast saying so.
+    h.state_mut().run("file.save", json!({})).unwrap();
+    h.run_steps(1);
+    assert!(h.query_by_label("Commit message").is_none() && h.query_by_label("Uploading…").is_none(), "no dialog");
+    until(&mut h, "the upload", |h| h.state().toast.as_ref().is_some_and(|(t, _)| t == "Uploaded plan.md to GitHub."));
+    assert!(!h.state().github.as_ref().unwrap().uploading());
+    let sent: Vec<Got> = requests(&got).into_iter().filter(|g| g.line.starts_with("PUT")).collect();
+    assert_eq!(sent.len(), 1, "one commit");
+    assert_eq!(sent[0].json()["message"], "Update plan.md");
+    assert_eq!(sent[0].json()["sha"], blob_sha(PLAN.as_bytes()), "over the blob downloaded");
+    let copy = plan_copy(&cache);
+    let saved = std::fs::read(&copy).unwrap();
+    assert_eq!(uploaded(&sent[0]), saved);
+    assert_eq!(h.state().github.as_ref().unwrap().origin(&copy.to_string_lossy()).unwrap().sha, blob_sha(&saved));
+    // Changed on GitHub since: GitHub refuses, and the dialog says so; kept, it isn't tried again.
+    refuse.store(true, SeqCst);
+    h.state_mut().run("doc.setText", json!({"text": "# Plan\n\nStep three.\n"})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("file.save", json!({})).unwrap();
+    until(&mut h, "the refusal", |h| h.query_by_label_contains("changed on GitHub after").is_some());
+    h.run_steps(3);
+    h.get_by_label("Keep this copy").click();
+    until(&mut h, "the dialog closed", |h| !h.state().github.as_ref().unwrap().uploading());
+    h.run_steps(5);
+    assert_eq!(requests(&got).iter().filter(|g| g.line.starts_with("PUT")).count(), 1, "tried once");
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("Step three."), "the copy kept");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn the_app_lists_groups_and_files_in_a_fixed_order_and_keeps_it() {
+    let (port, _got) = serve(|got| {
+        if got.is("GET", "/repos/someone/notes/git/trees/main?recursive=1") {
+            ("200 OK", TREE.as_bytes().to_vec())
+        } else if got.is("GET", "/repos/someone/notes/contents/docs/plan.md?ref=main") {
+            ("200 OK", PLAN.as_bytes().to_vec())
+        } else if got.is("GET", "/repos/someone/notes/contents/readme.txt?ref=main") {
+            ("200 OK", b"Hello".to_vec())
+        } else {
+            ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec())
+        }
+    });
+    let cache = cache("order");
+    let mut h = harness(port, &cache, true);
+    // readme.txt opened first, then plan.md: listed by name all the same.
+    until(&mut h, "the list", |h| h.query_by_label("readme.txt").is_some());
+    h.get_by_label("readme.txt").click();
+    until(&mut h, "readme open", |h| h.state().session.active().is_some_and(|d| d.display_title() == "readme.txt"));
+    h.run_steps(2);
+    h.get_by_label("Repository files").click();
+    h.run_steps(3);
+    open_plan(&mut h);
+    let listed = |h: &H| monun_ui_egui::groups::open_files_listed(h.state()).into_iter().map(|f| f.title).collect::<Vec<_>>();
+    assert_eq!(listed(&h), ["plan.md", "readme.txt"]);
+    // The Sort menu offers no order of one's own (a finger scrolling would drag a row), and says
+    // nothing of dragging.
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Group panel").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Sort Groups and Files").click();
+    h.run_steps(2);
+    assert_eq!(h.query_all_by_label("By name").count(), 2, "groups and files by name");
+    assert!(h.query_by_label("Your own order").is_none());
+    assert!(h.query_by_label_contains("drag a group").is_none());
+    h.get_by_label("Most recently used first").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.group_order, monun_ui_egui::groups::GroupOrder::Recent);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Sort Groups and Files").click();
+    h.run_steps(2);
+    h.get_by_label("By type").click();
+    h.run_steps(3);
+    assert_eq!(listed(&h), ["plan.md", "readme.txt"], ".md before .txt");
+    // Kept in the app's storage for the next start.
+    drop(h);
+    let mut again = harness(port, &cache, true);
+    again.run_steps(2);
+    assert_eq!(again.state().ui.group_order, monun_ui_egui::groups::GroupOrder::Recent);
+    assert_eq!(again.state().ui.file_order, monun_ui_egui::groups::FileOrder::Kind);
+    assert_eq!(listed(&again), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn a_copy_whose_upload_failed_is_sent_again_as_the_app_comes_back_not_replaced() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let plan = Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
+    let down = Arc::new(AtomicBool::new(true));
+    let (on_github, no_network) = (plan.clone(), down.clone());
+    // GitHub names the file by its blob: a copy saved here differs from it until it goes up.
+    let (port, got) = serve(move |got| {
+        let now = on_github.lock().unwrap().clone();
+        if got.is("GET", "/repos/someone/notes/git/trees/main?recursive=1") {
+            ("200 OK", tree_of(&now))
+        } else if got.is("GET", "/repos/someone/notes/contents/docs/plan.md?ref=main") {
+            ("200 OK", now)
+        } else if got.is("PUT", "/repos/someone/notes/contents/docs/plan.md ") {
+            if no_network.load(SeqCst) {
+                ("503 Service Unavailable", br#"{"message":"Unavailable"}"#.to_vec())
+            } else {
+                *on_github.lock().unwrap() = uploaded(got);
+                ("200 OK", written(got))
+            }
+        } else {
+            ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec())
+        }
+    });
+    let cache = cache("unsent");
+    let mut h = harness(port, &cache, true);
+    open_plan(&mut h);
+    let ours = "# Plan\n\nStep two, saved on the train.\n";
+    h.state_mut().run("doc.setText", json!({"text": ours})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("file.save", json!({})).unwrap();
+    until(&mut h, "the failure", |h| h.query_by_label_contains("503").is_some());
+    press(&mut h, "OK");
+    let _ = requests(&got);
+    // Back after a while, the network back too: sent again, never replaced by GitHub's version.
+    down.store(false, SeqCst);
+    h.state_mut().github.as_mut().unwrap().away = 1;
+    std::thread::sleep(Duration::from_millis(1100));
+    until(&mut h, "sent again", |h| h.state().toast.as_ref().is_some_and(|(t, _)| t == "Uploaded plan.md to GitHub."));
+    let asked = requests(&got);
+    assert!(asked.iter().any(|g| g.line.starts_with("GET /repos/someone/notes/git/trees")), "GitHub read again");
+    assert!(!asked.iter().any(|g| g.line.starts_with("GET /repos/someone/notes/contents/docs/plan.md")), "not downloaded over it");
+    assert_eq!(asked.iter().filter(|g| g.line.starts_with("PUT")).count(), 1);
+    assert_eq!(std::fs::read_to_string(plan_copy(&cache)).unwrap(), ours);
+    assert_eq!(plan.lock().unwrap().as_slice(), ours.as_bytes(), "on GitHub now");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn typing_saved_from_the_editor_is_uploaded() {
+    let cache = cache("typed");
+    let (port, got) = notes(Arc::new(Mutex::new(PLAN.as_bytes().to_vec())), |got| ("200 OK", written(got)));
+    let mut h = harness(port, &cache, true);
+    open_plan(&mut h);
+    let _ = requests(&got);
+    // Typing stays in the editor's draft and is saved as it goes to the workbook: the document
+    // never shows changes not saved.
+    let typed = "# Plan\n\nStep two, typed.\n";
+    h.state_mut().doc_view.draft.as_mut().expect("the editor's draft").text = typed.to_string();
+    h.state_mut().run("file.save", json!({})).unwrap();
+    until(&mut h, "the upload", |h| h.state().toast.as_ref().is_some_and(|(t, _)| t == "Uploaded plan.md to GitHub."));
+    let sent: Vec<Got> = requests(&got).into_iter().filter(|g| g.line.starts_with("PUT")).collect();
+    assert_eq!(sent.len(), 1, "one commit");
+    assert_eq!(uploaded(&sent[0]), typed.as_bytes());
     let _ = std::fs::remove_dir_all(&cache);
 }

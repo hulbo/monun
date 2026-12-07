@@ -141,10 +141,19 @@ impl SheetApp {
         self.ui.doc_views.truncate(crate::DOC_VIEWS_MAX);
     }
 
-    /// Shows a Markdown or text file just opened as it was last shown.
+    /// Shows a Markdown or text file just opened as it was last shown. In the Android app
+    /// ([`SheetApp::github`]) a Markdown file not shown yet shows with Fit Width: a phone's page is
+    /// narrow for a table at its own width.
     fn recall_doc_view(&mut self) {
-        let Some(path) = self.session.active().filter(|d| d.is_text_file()).and_then(|d| d.path.clone()) else { return };
-        let Some(v) = self.ui.doc_views.iter().find(|v| v.path == path).cloned() else { return };
+        let Some(d) = self.session.active().filter(|d| d.is_text_file()) else { return };
+        let Some(path) = d.path.clone() else { return };
+        let markdown = d.text_kind() == Some(monun_engine::docs::TextKind::Markdown);
+        let Some(v) = self.ui.doc_views.iter().find(|v| v.path == path).cloned() else {
+            if markdown && self.github.is_some() {
+                let _ = self.session.run("doc.view", json!({"fitWidth": true}));
+            }
+            return;
+        };
         let mut view = json!({"fitWidth": v.fit_width});
         if !v.mode.is_empty() {
             view["mode"] = json!(v.mode);
@@ -275,7 +284,9 @@ impl SheetApp {
                         Err(_) => return Some(Err("files must be one of tabs, name, kind".into())),
                     }
                 }
-                Ok(json!({"groups": self.ui.group_order, "files": self.ui.file_order}))
+                // The Android app lists them in a fixed order only, and keeps it in its storage.
+                crate::github::keep_orders(self);
+                Ok(json!({"groups": crate::groups::group_order(self), "files": crate::groups::file_order(self)}))
             }
             "view.animations" => {
                 self.ui.animations = p.get("on").and_then(Json::as_bool).unwrap_or(!self.ui.animations);

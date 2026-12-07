@@ -2208,6 +2208,7 @@ const MORE: &[(&str, &str)] = &[
     ("Uploading…", "올리는 중…"),
     ("Uploaded {name} to GitHub.", "{name} 파일을 GitHub에 올렸습니다."),
     ("Downloaded {name} from GitHub.", "{name} 파일을 GitHub에서 받았습니다."),
+    ("Brought {n} files up to date from GitHub.", "GitHub에서 파일 {n}개를 새로 받았습니다."),
     ("{name} is as GitHub has it.", "{name}: GitHub에 있는 것과 같습니다."),
     ("GitHub: how this file stands, Download Again and Upload", "GitHub: 이 파일의 상태, 다시 받기와 올리기"),
     ("just now", "방금"),
