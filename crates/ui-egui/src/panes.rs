@@ -40,10 +40,12 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         return;
     }
     // The memo and group panels go where they are put: a column on either side, or a layer over
-    // the files in a corner. The others are a column on the right.
+    // the files in a corner. The others are a column on the right. On a phone's screen the memo
+    // panel is a layer across the files' whole width: a column would leave them a sliver.
     let movable = matches!(pane.as_str(), "comments" | "group");
-    if movable && app.ui.side_layer {
-        layer(app, ui, &pane, &t);
+    let across = pane == "comments" && crate::ribbon::narrow(ui.ctx());
+    if movable && (app.ui.side_layer || across) {
+        layer(app, ui, &pane, &t, across);
         return;
     }
     // Capped at half the window so a pane can never cover the sheet, whatever its content asks for.
@@ -302,15 +304,15 @@ impl Corner {
 
 /// The memo or group panel floating over the files' area (`ui`'s room) in its corner: as large as
 /// it was made (its free edges, those away from its corner, drag to resize it; a double-click on
-/// one goes back), or at first a column's width and as tall as it needs up to most of the area.
-/// Its top corners keep clear of a document's tool bar.
-fn layer(app: &mut SheetApp, ui: &mut Ui, pane: &str, t: &Tokens) {
+/// one goes back), or at first a column's width and as tall as it needs up to most of the area;
+/// `across`, as wide as the area. Its top corners keep clear of a document's tool bar.
+fn layer(app: &mut SheetApp, ui: &mut Ui, pane: &str, t: &Tokens, across: bool) {
     use egui::{Align2, pos2};
     let area = ui.available_rect_before_wrap();
     let top = area.top() + HEADER_H + LAYER_INSET;
     let widest = (area.width() - 2.0 * LAYER_INSET).max(LAYER_MIN_W);
     let tallest = (area.bottom() - LAYER_INSET - top).max(LAYER_MIN_H);
-    let width = app.ui.side_layer_w.unwrap_or(LAYER_W).clamp(LAYER_MIN_W, widest);
+    let width = if across { widest } else { app.ui.side_layer_w.unwrap_or(LAYER_W).clamp(LAYER_MIN_W, widest) };
     // Auto Height (no height chosen): as tall as what it holds, up to the whole area.
     let chosen = app.ui.side_layer_h.map(|h| h.clamp(LAYER_MIN_H, tallest));
     let tall = chosen.unwrap_or(tallest);

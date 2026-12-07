@@ -1458,9 +1458,11 @@ fn upload_dialog(app: &mut SheetApp, ctx: &egui::Context) {
 }
 
 /// Back, pressed while the files are listed over the open files: the list closes, as a phone's
-/// back closes what was opened over the page. Whether it did.
+/// back closes what was opened over the page (GitHub's window and the memo panel first). Whether
+/// it did.
 pub(crate) fn back_to_files(app: &mut SheetApp) -> bool {
     let files_open = app.session.active().is_some();
+    let memos = crate::panes::memos_shown(app) && crate::panes::memo_allowed(app);
     match app.github.as_mut() {
         // An upload on its way stays, its dialog with it: back does nothing meanwhile.
         Some(st) if st.upload.as_ref().is_some_and(|u| matches!(u.step, Step::Sending(_))) => true,
@@ -1468,6 +1470,11 @@ pub(crate) fn back_to_files(app: &mut SheetApp) -> bool {
         Some(st) if st.sync.is_some() || st.upload.is_some() => {
             st.sync = None;
             st.upload = None;
+            true
+        }
+        // Then the memo panel.
+        Some(_) if memos => {
+            app.run_or_alert("review.showComments", json!({"on": false}));
             true
         }
         Some(st) if st.browsing && files_open => {

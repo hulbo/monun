@@ -674,7 +674,7 @@ fn downloading_again_over_changes_not_uploaded_is_asked_first() {
 }
 
 #[test]
-fn memos_on_a_copy_are_kept_on_the_device_and_back_at_the_next_start() {
+fn memos_on_a_copy_are_kept_on_the_device_and_listed_from_the_paragraph_on_a_phone() {
     use egui::accesskit::Role;
     let cache = cache("memos");
     let plan = || Arc::new(Mutex::new(PLAN.as_bytes().to_vec()));
@@ -701,5 +701,29 @@ fn memos_on_a_copy_are_kept_on_the_device_and_back_at_the_next_start() {
     assert_eq!(again.state().ui.memos.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Check the dates"]);
     open_plan(&mut again);
     assert!(again.query_by_role_and_label(Role::Button, "Memo").is_some(), "the paragraph marked again");
+    // The title bar has no room for the memo panel's button: the paragraph's menu shows the panel,
+    // across the whole width.
+    assert!(again.query_by_label("Comments").is_none(), "no button for it");
+    again.get_by_label("Step one.").click_secondary();
+    again.run_steps(3);
+    again.get_by_label("Memo List").click();
+    again.run_steps(3);
+    assert!(again.state().session.comments_pane);
+    let card = again.get_by_role_and_label(Role::Button, "Check the dates").rect();
+    assert!(card.width() > 340.0, "across the 420-point window (a column: 300 at most): {card:?}");
+    // Back closes it, the file staying.
+    let uid = again.state().session.active().unwrap().uid;
+    for pressed in [true, false] {
+        again.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::BrowserBack,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    again.run_steps(2);
+    assert!(!again.state().session.comments_pane, "back closed the panel");
+    assert_eq!(again.state().session.active().unwrap().uid, uid);
     let _ = std::fs::remove_dir_all(&cache);
 }

@@ -1400,6 +1400,7 @@ fn act(app: &mut SheetApp, ctx: &egui::Context, action: Option<preview::Action>,
         Some(preview::Action::Link(target)) => follow_link(app, ctx, &target),
         Some(preview::Action::Memo(line)) => crate::memos::start(app, line),
         Some(preview::Action::LinkFile(line)) => crate::memos::start_link(app, line),
+        Some(preview::Action::Memos) if !crate::panes::memos_shown(app) => crate::panes::toggle_memos(app),
         Some(preview::Action::SavePicture(source)) => save_picture(app, ctx, &source),
         Some(preview::Action::Goto(line)) if mode != Mode::View => {
             app.doc_view.goto_line = Some(line);

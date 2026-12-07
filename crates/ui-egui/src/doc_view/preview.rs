@@ -23,6 +23,8 @@ pub enum Action {
     Memo(usize),
     /// Link the paragraph starting on this line to a file.
     LinkFile(usize),
+    /// Show the memo panel (on a phone's screen, whose title bar has no room for its button).
+    Memos,
     /// Save the diagram of this Mermaid text as a picture.
     SavePicture(String),
 }
@@ -111,6 +113,12 @@ fn clicks(resp: &egui::Response, line: usize, cx: &Cx, out: &mut Out, picture: O
             let item = item.on_disabled_hover_text(cx.lang.tr("Save the file to put memos on its paragraphs."));
             if item.on_hover_text(cx.lang.tr("Shows in the margin; a click opens the file, and the mouse's Back button comes back.")).clicked() {
                 out.action = Some(Action::LinkFile(line));
+            }
+            if crate::ribbon::narrow(ui.ctx()) {
+                ui.separator();
+                if ui.button(cx.lang.tr("Memo List")).clicked() {
+                    out.action = Some(Action::Memos);
+                }
             }
         }
     });
