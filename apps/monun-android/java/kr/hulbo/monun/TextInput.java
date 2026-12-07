@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.NativeActivity;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -28,8 +29,9 @@ import java.util.Map;
  * Korean either.
  *
  * <p>This view, 1×1 px in the activity's content (whose surface the app draws; views draw
- * nothing), holds the focus. While egui has a text field focused ({@link #edit}) it is a text
- * editor and gives the input method a connection; what the input method composes, commits and
+ * nothing), holds the focus. While egui takes text ({@link #edit}: a text field focused, or the
+ * grid with a keyboard attached, typing into the selected cell) it is a text editor and gives the
+ * input method a connection; what the input method composes, commits and
  * deletes is queued for the app ({@link #take}), which a thread of the app waits for
  * ({@link #waitForText}). Keys the input method lets through still reach the app as keys.
  *
@@ -54,6 +56,7 @@ public final class TextInput extends View {
     private static TextInput view;
     private static boolean wantEdit;
     private static boolean wantSecret;
+    private static boolean wantKeyboard;
     private boolean editing;
     private boolean secret;
     /** The field's text around the caret, the composition in it; the connection edits it. */
@@ -87,16 +90,40 @@ public final class TextInput extends View {
     }
 
     /**
-     * Makes the view a text editor (a text field has egui's focus) or not; {@code secret} for a
-     * password. Every call starts the input method afresh: a composition in progress ends.
+     * Makes the view a text editor (egui takes text) or not; {@code secret} for a password.
+     * {@code keyboard}: a text field, for which the on-screen keyboard shows; otherwise the grid
+     * with a cell selected, which takes text only from a keyboard attached (typing into a cell, as
+     * on a PC), so a tap on a cell brings up no on-screen keys. Every call starts the input method
+     * afresh: a composition in progress ends.
      */
-    public static void edit(final boolean on, final boolean secret) {
+    public static void edit(final boolean on, final boolean secret, final boolean keyboard) {
         MAIN.post(new Runnable() {
             @Override
             public void run() {
                 wantEdit = on;
                 wantSecret = secret;
+                wantKeyboard = keyboard;
                 if (view != null) {
+                    view.restart();
+                }
+            }
+        });
+    }
+
+    /**
+     * The cell's editor opened over the grid (typing into the cell, F2, a double tap): with the
+     * grid already taking text (a keyboard attached), the input method goes on as it was, what it
+     * composes and the keys typed meanwhile too, rather than start afresh (a keyboard restarting
+     * drops the keys typed while it does). Otherwise it starts as for any text field.
+     */
+    public static void handOver() {
+        MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                wantEdit = true;
+                wantSecret = false;
+                wantKeyboard = true;
+                if (view != null && !view.editing) {
                     view.restart();
                 }
             }
@@ -230,9 +257,26 @@ public final class TextInput extends View {
         return (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
     }
 
+    /** Whether a keyboard is attached (DeX's, a Bluetooth one), its keys not hidden. */
+    private boolean keys() {
+        Configuration c = getResources().getConfiguration();
+        return c.keyboard != Configuration.KEYBOARD_NOKEYS
+                && c.keyboard != Configuration.KEYBOARD_UNDEFINED
+                && c.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES;
+    }
+
+    /** A keyboard attached or taken away: the grid takes text or not (see {@link #edit}). */
+    @Override
+    protected void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        if (wantEdit && !wantKeyboard && editing != keys()) {
+            restart();
+        }
+    }
+
     /** Takes up what egui asked for last, starting the input method afresh. */
     private void restart() {
-        editing = wantEdit;
+        editing = wantEdit && (wantKeyboard || keys());
         secret = wantSecret;
         // A composition ends with the field it was for, not in the next one.
         composing = "";
@@ -247,10 +291,14 @@ public final class TextInput extends View {
             return;
         }
         imm.restartInput(this);
-        if (editing) {
+        if (editing && wantKeyboard) {
             // As an EditText tapped asks: with a keyboard attached (DeX) the input method still
             // keeps its on-screen keys hidden unless the system's setting shows them.
             imm.showSoftInput(this, 0);
+        } else {
+            // No field, or the grid, which takes a keyboard's typing only: the on-screen keys a
+            // field brought up go (the input method still composes what the keyboard types).
+            imm.hideSoftInputFromWindow(getWindowToken(), 0);
         }
     }
 

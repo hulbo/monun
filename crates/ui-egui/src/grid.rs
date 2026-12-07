@@ -33,6 +33,7 @@ mod quadrant;
 mod selection;
 mod show;
 mod tables;
+mod typing;
 
 pub(crate) use cell_paint::paint_border;
 #[cfg(test)]
@@ -52,6 +53,7 @@ pub use show::show;
 #[cfg(test)]
 use tables::filter_table_range;
 pub use tables::{TableHeading, filter_button_rect, heading_table, table_headings};
+pub use typing::{Handover, ime_owner};
 
 pub const COL_HEADER_H: f32 = 21.0;
 /// Sheet units are 96-dpi pixels (as in XLSX); on screen one unit is drawn at this many points.
@@ -253,6 +255,8 @@ pub struct GridState {
     pub touch_pan: bool,
     /// What the macro step editor shows on the grid (Check, debugging).
     pub macro_overlay: Option<crate::macro_editor::MacroOverlay>,
+    /// The input method's context while the grid has the keyboard (`typing`).
+    pub ime: egui::ImeContextTracker,
 }
 
 /// Ctrl+wheel zoom for one (doc uid, sheet). egui eases a notch in over several frames and

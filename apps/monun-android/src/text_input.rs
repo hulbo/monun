@@ -230,10 +230,11 @@ fn press(key: egui::Key, times: i64) -> Vec<egui::Event> {
     stroke.iter().cycle().take(2 * times).cloned().collect()
 }
 
-/// Makes the input method's view a text editor while egui has a text field focused, starts the
-/// input method afresh as the focus moves to another field or egui interrupts a composition, and
-/// gives it the field's text around the caret. An output hook sees the pass's settled
-/// `PlatformOutput::ime`.
+/// Makes the input method's view a text editor while egui takes text (a text field focused, or
+/// the grid: typing into the selected cell), starts the input method afresh as the focus moves to
+/// another field or egui interrupts a composition (not as the grid hands its composition to the
+/// cell's editor), and gives it the field's text around the caret. An output hook sees the pass's
+/// settled `PlatformOutput::ime`, after `grid::Handover`'s (added before it).
 #[derive(Default)]
 pub struct ImeOut {
     /// The field last given the input method, and whether it is a password's.
@@ -249,16 +250,33 @@ impl egui::Plugin for ImeOut {
 
     fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
         let took = TOOK.swap(false, Ordering::Relaxed);
+        // The view drives the input method (below), so the interruption is taken from egui-winit:
+        // its own (a hide and a show of the keyboard on the activity's window) would hide the
+        // on-screen keys the view has just asked for, as the focus moves from the grid to a field.
+        let interrupt = output.platform_output.ime.as_mut().is_some_and(|ime| std::mem::take(&mut ime.should_interrupt_composition));
         let ime = output.platform_output.ime.as_ref();
         let field = ime.map(|ime| (ime.owner, ime.context_generation, matches!(ime.purpose, egui::IMEPurpose::Password)));
-        let interrupt = ime.is_some_and(|ime| ime.should_interrupt_composition);
         if field != self.field || interrupt {
+            // The grid takes text while a cell is selected (`grid::typing`). The cell's editor
+            // opening over it (typing, F2) takes up its input as it is: what the input method
+            // composes goes on there (`TextInput.handOver`). Another field the focus moved to
+            // (a click, a dialog) interrupts it and starts afresh.
+            let grid = monun_ui_egui::grid::ime_owner();
+            let handover =
+                !interrupt && self.field.is_some_and(|(owner, ..)| owner == grid) && field.is_some_and(|(owner, _, secret)| owner != grid && !secret);
             self.field = field;
             self.sent = None;
-            if let Ok(mut composing) = COMPOSING.lock() {
-                composing.clear();
+            if handover {
+                call("handOver", |env, class| {
+                    env.call_static_method(class, jni_str!("handOver"), jni_sig!("()V"), &[])?;
+                    Ok(())
+                });
+            } else {
+                if let Ok(mut composing) = COMPOSING.lock() {
+                    composing.clear();
+                }
+                edit(field.is_some(), field.is_some_and(|(_, _, secret)| secret), field.is_some_and(|(owner, ..)| owner != grid));
             }
-            edit(field.is_some(), field.is_some_and(|(_, _, secret)| secret));
         }
         let Some(egui::output::IMESurroundingText::Available(around)) = ime.map(|ime| &ime.surrounding_text) else { return };
         let Some(now) = selection(around) else { return };
@@ -277,10 +295,11 @@ fn selection(around: &egui::output::IMESurroundingTextPayload) -> Option<(String
     Some((around.text.clone(), cursor.min(anchor), cursor.max(anchor)))
 }
 
-/// Tells the view whether it is a text editor now (`TextInput.edit`).
-fn edit(on: bool, secret: bool) {
+/// Tells the view whether it is a text editor now (`TextInput.edit`); `keyboard` for a text
+/// field, which brings up the on-screen keys (the grid takes a keyboard's typing only).
+fn edit(on: bool, secret: bool, keyboard: bool) {
     call("edit", |env, class| {
-        env.call_static_method(class, jni_str!("edit"), jni_sig!("(ZZ)V"), &[JValue::from(on), JValue::from(secret)])?;
+        env.call_static_method(class, jni_str!("edit"), jni_sig!("(ZZZ)V"), &[JValue::from(on), JValue::from(secret), JValue::from(keyboard)])?;
         Ok(())
     });
 }

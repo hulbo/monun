@@ -53,6 +53,7 @@ mod formula_popup;
 mod freeze_handles;
 mod github;
 mod go_to_dialog;
+mod grid_typing;
 mod header_autofit;
 mod header_column_drag;
 mod host_chrome;

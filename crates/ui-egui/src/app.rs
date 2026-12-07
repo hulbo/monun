@@ -134,6 +134,8 @@ impl SheetApp {
     pub fn setup_context_for_language(ctx: &egui::Context, dark: bool, language: i18n::Language) {
         ctx.set_fonts(theme::font_definitions_for_language(language));
         theme::apply(ctx, dark);
+        // Before a shell's plugins, which then see the input method's output as the platform will.
+        ctx.add_plugin(crate::grid::Handover::default());
     }
 
     /// Per-frame logic (control channel, screenshots). Call before `ui`.

@@ -1,6 +1,7 @@
 use super::geo::Geo;
 use super::interact::delete_selected_object;
 use super::menus::is_checkbox;
+use super::typing;
 use super::{CellRef, Drag, Sheet, SheetApp, json};
 
 /// Grid keyboard handling when no text field has focus.
@@ -29,11 +30,13 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
         || matches!(app.grid.drag, Drag::Fill { menu: true, .. })
         || app.macros.question.is_some()
     {
+        typing::absent(app, ctx);
         return;
     }
     if ctx.memory(|m| m.focused()).is_none() {
         resp.request_focus();
     }
+    typing::offer(app, ctx, resp.layer_id, geo, sh);
     // The grid owns arrows, Tab and Escape (egui would otherwise move focus between widgets).
     ctx.memory_mut(|m| {
         m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
@@ -48,8 +51,15 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     // Alt shortcuts type their character too on Windows and Linux (Alt+= sends Text("=")): once
     // a shortcut ran, that text must not start an edit over what it just did.
     let mut shortcut_ran = false;
-    for ev in events {
+    for (index, ev) in events.iter().cloned().enumerate() {
         match ev {
+            // What an input method composes or commits starts the edit as typed text does; a
+            // syllable still composed goes on in the editor.
+            egui::Event::Ime(egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_))
+                if !shortcut_ran && typing::take(app, ctx, events.get(index..).unwrap_or_default()) =>
+            {
+                return;
+            }
             egui::Event::Copy => {
                 app.copy_to_clipboard(ctx, "edit.copy");
             }

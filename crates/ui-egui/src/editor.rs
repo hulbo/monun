@@ -47,6 +47,10 @@ pub struct EditState {
     /// The cell's text when an F2-style edit began. Committing it unchanged leaves the cell alone
     /// (no undo step, the workbook stays clean). `None` for an edit started by typing.
     pub original: Option<String>,
+    /// What the input method was composing when it opened this edit from the grid: the field
+    /// takes it as the input method's pre-edit the first pass it has the keyboard, and the input
+    /// method goes on composing it there (`grid::typing`).
+    pub preedit: Option<String>,
 }
 
 impl EditState {
@@ -75,6 +79,7 @@ impl EditState {
             caret_to_end: true,
             completion: None,
             original,
+            preedit: None,
         }
     }
 

@@ -330,6 +330,17 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
         ed.keep_selection = true;
     }
     let synced = mine && !dialog_open && (ed.request_focus || ed.sync_caret);
+    // A syllable the input method was composing when typing on the grid opened this edit: the
+    // field takes it as the input method's own, before this pass's events, the first pass it has
+    // the keyboard (the pass that opened the edit only asked for it). It goes if the field
+    // didn't get the keyboard.
+    if mine
+        && !ed.request_focus
+        && let Some(preedit) = ed.preedit.take()
+        && focused == Some(id)
+    {
+        ui.ctx().input_mut(|i| i.events.insert(0, egui::Event::Ime(egui::ImeEvent::Preedit { text: preedit, active_range_chars: None })));
+    }
     let edit = if multiline || ed.text.contains('\n') { TextEdit::multiline(&mut ed.text) } else { TextEdit::singleline(&mut ed.text) };
     let edit = edit.interactive(!dialog_open);
     let caret_index = ed.caret;
