@@ -191,13 +191,13 @@ fn the_memo_and_group_panels_show_and_hide_from_the_title_bar() {
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Comments").click();
     h.run_steps(3);
     assert_eq!(toggled(&h, "Comments"), Some(true));
-    assert!(h.query_by_label("No memos in this document yet.").is_some());
+    assert!(h.query_by_label("No memos yet.").is_some());
     assert!(h.query_by_label("No comments on this sheet yet. Select a cell and choose New Comment.").is_none(), "no words for cells");
     // The same button hides it.
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Comments").click();
     h.run_steps(3);
     assert_eq!(toggled(&h, "Comments"), Some(false));
-    assert!(h.query_by_label("No memos in this document yet.").is_none());
+    assert!(h.query_by_label("No memos yet.").is_none());
 
     // The group panel takes its place, and goes the same way.
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Comments").click();
@@ -279,19 +279,42 @@ fn the_memo_panel_lists_the_groups_other_files_and_goes_to_them() {
     h.state_mut().enter_window(md);
     h.state_mut().run("review.showComments", json!({"on": true})).unwrap();
     h.run_steps(4);
-    // The Markdown file in front: its memo first, then the workbook's comment under its name.
-    assert!(h.query_by_label("Rename this heading").is_some());
-    assert!(h.query_by_label("Other files of the group").is_some());
+    // The Markdown file in front: every memo, then the workbook's comment, each a card of its
+    // file's name and what it says, and nothing else.
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Rename this heading").is_some());
+    assert!(h.query_by_label("Other files of the group").is_none());
+    assert!(h.query_by_label_contains("2026-11-05").is_none(), "no date");
+    assert!(h.query_by_label_contains("# b").is_none(), "no quote");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Check this total").click();
     h.run_steps(4);
     let d = h.state().session.active().unwrap();
     assert_eq!(d.display_title(), "a.xlsx", "the comment's file comes to the front");
     assert_eq!(d.selection.active.a1(), "B2", "on its cell");
-    // And back: from the workbook, the Markdown file's memo.
+    // From the workbook, the Markdown file's memo: a click opens it in the memo window.
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename this heading").click();
     h.run_steps(4);
-    assert_eq!(h.state().session.active().unwrap().display_title(), "b.md");
+    assert!(h.query_by_label("Edit Memo").is_some());
     assert_eq!(h.state().memos.picked, Some(1), "with its memo picked");
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Edit Memo").is_none());
+    // Back on the Markdown file, the bin right of its file's name deletes it, at the second click.
+    h.state_mut().enter_window(md);
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.memos.len(), 1, "not at the first");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete").click();
+    h.run_steps(3);
+    assert!(h.state().ui.memos.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

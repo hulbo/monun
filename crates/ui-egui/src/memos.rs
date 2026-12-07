@@ -1,13 +1,13 @@
 //! Memos on Markdown files: a note on a paragraph, made with a right click on it in the rendered
 //! document (View, or Side by Side's right half) and written in a window of its own ([`dialog`]),
 //! marked beside the paragraph and listed in the memo panel. The mark shows its memos above the
-//! pointer, and a click on it opens them in that window to change. The memo panel shows the file in front's memos (a workbook's: its sheet's comments),
-//! then those of the group's other files, each file's under its name; a click on one goes there.
+//! pointer, and a click on it opens them in that window to change. The memo panel lists every
+//! memo, each a card of its file's name and what it says ([`panel`]).
 //! They are 모눈's own, kept by the file's path, not in the .md: a work document stays as it is.
 //! A file under the working root folder keeps its memos in the root ([`root_file`]), so they go to
 //! other PCs with it (git); any other with the interface's settings ([`crate::UiState::memos`]).
 //! A memo remembers its paragraph's line and first words, and follows the paragraph as the text
-//! around it changes; one whose paragraph is gone shows first in the panel, as lost.
+//! around it changes; one whose paragraph is gone shows first in the panel, dimmed.
 
 pub mod root_file;
 
@@ -57,7 +57,7 @@ pub struct State {
     pub draft: Option<Draft>,
     /// The memo picked last (its mark clicked, or its paragraph gone to), drawn outlined.
     pub picked: Option<u64>,
-    /// A memo whose Delete waits for a second click.
+    /// A memo whose bin in the panel waits for a second click.
     deleting: Option<u64>,
 }
 
@@ -211,61 +211,114 @@ pub(crate) fn placed(app: &mut SheetApp, path: &str, text: &str) -> Vec<(DocMemo
     out
 }
 
-/// What the panel asks for, done once it is drawn.
-enum Act {
-    Go(u64, usize),
-    /// Open the file a link goes to.
-    Open(String),
-    Edit(DocMemo),
-    Delete(u64, String),
+/// A memo as the panel shows it: on the file in front or not, and whether its paragraph is gone
+/// (known only for the file in front).
+struct Card {
+    memo: DocMemo,
+    front: bool,
+    lost: bool,
 }
 
-/// The memo panel: the file in front's memos (a workbook's: its sheet's comments), then the group's
-/// other files'.
+/// A workbook's cell comment as the panel shows it: which window's document, sheet and cell.
+#[derive(Clone, Debug, PartialEq)]
+struct Comment {
+    uid: u64,
+    name: String,
+    sheet: usize,
+    cell: String,
+    text: String,
+}
+
+/// What a click in the panel asked for, done once it is drawn.
+enum Ask {
+    Edit(DocMemo, Option<usize>),
+    Open(String),
+    Arm(u64),
+    Delete(u64, String),
+    Comment(Comment),
+}
+
+/// The memo panel: every memo, each a card of its file's name and what it says, the file in front's
+/// first (in its order), then the other files' (by name). A click on a memo opens it in the memo
+/// window (on the file in front, at its paragraph too); on a link, opens the file it goes to. The
+/// bin right of the name deletes it, after a second click. A workbook in front lists its sheet's
+/// comments first; the group's other workbooks' come last, a click going to their cell.
 pub(crate) fn panel(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    if let Some(name) = app.session.active().map(|d| d.display_title()) {
-        file_header(ui, &t, &name, None, true);
-    }
-    if crate::doc_view::is_active(app) {
-        this_document(app, ui);
-    } else {
+    let document = crate::doc_view::is_active(app);
+    if !document {
         crate::panes::comments(app, ui);
+        ui.add_space(6.0);
     }
-    group(app, ui, &t);
+    let memos = every_memo(app);
+    let comments = group_comments(app);
+    if document && memos.is_empty() && comments.is_empty() {
+        ui.label(egui::RichText::new(app.ui.language.tr("No memos yet.")).font(theme::ui_font(12.5)).color(t.text_dim));
+    }
+    let mut asked = None;
+    for card in &memos {
+        let picked = app.memos.picked == Some(card.memo.id);
+        let armed = app.memos.deleting == Some(card.memo.id);
+        if let Some(a) = memo_box(ui, &t, card, picked, armed) {
+            asked = Some(a);
+        }
+    }
+    for c in &comments {
+        let resp = card_box(ui, &t, (&c.name, false, None), None, |ui, width| body(ui, &c.text, t.text, width));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &c.text));
+        if resp.clicked() {
+            asked = Some(Ask::Comment(c.clone()));
+        }
+    }
+    // A click anywhere but on a bin lets the bin waiting for its second one go.
+    let binned = matches!(asked, Some(Ask::Arm(_) | Ask::Delete(..)));
+    if !binned && ui.input(|i| i.pointer.any_click()) {
+        app.memos.deleting = None;
+    }
+    match asked {
+        Some(Ask::Edit(m, line)) => {
+            app.memos.picked = Some(m.id);
+            if let Some(line) = line {
+                crate::doc_view::go_to_line(app, line);
+            }
+            write(app, Draft { id: Some(m.id), path: m.path, line: m.line, quote: m.quote, text: m.text, focus: true });
+        }
+        Some(Ask::Open(to)) => open_link(app, &to),
+        Some(Ask::Arm(id)) => app.memos.deleting = Some(id),
+        Some(Ask::Delete(id, path)) => {
+            app.memos.deleting = None;
+            delete(app, id, &path);
+        }
+        Some(Ask::Comment(c)) => go_to(app, &c),
+        None => {}
+    }
 }
 
-/// A file's name over its memos: its icon, its name (the file in front's in the accent colour) and
-/// how many memos it has.
-fn file_header(ui: &mut Ui, t: &Tokens, name: &str, count: Option<usize>, front: bool) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let icon = Rect::from_center_size(pos2(r.left() + 8.0, r.center().y), vec2(14.0, 14.0));
-    icons::paint(ui.painter(), icon, crate::file_tabs::path_icon(name), if front { t.accent } else { t.text_dim });
-    let small = theme::ui_font(11.5);
-    let count = count.map(|n| n.to_string()).unwrap_or_default();
-    let count_w = ui.painter().layout_no_wrap(count.clone(), small.clone(), t.text_dim).size().x;
-    ui.painter().text(pos2(r.right() - 2.0, r.center().y), Align2::RIGHT_CENTER, &count, small, t.text_dim);
-    let font = theme::ui_bold(12.5);
-    let shown = crate::file_tabs::fit(ui, name, &font, (r.right() - icon.right() - count_w - 14.0).max(20.0));
-    ui.painter().text(pos2(icon.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown, font, if front { t.text } else { t.text_dim });
-    ui.add_space(2.0);
+/// Every memo: the file in front's in its order (each where its paragraph is now), then the other
+/// files', by name, each file's in its order.
+fn every_memo(app: &mut SheetApp) -> Vec<Card> {
+    root_file::ensure(app);
+    let front = memo_file(app).ok();
+    let mut out = Vec::new();
+    if let Some(path) = &front {
+        let text = live_text(app);
+        out.extend(placed(app, path, &text).into_iter().map(|(memo, at)| Card { memo, front: true, lost: at.is_none() }));
+    }
+    let mut rest: Vec<DocMemo> = all(app).filter(|m| front.as_deref().is_none_or(|f| !same_path(&m.path, f))).cloned().collect();
+    rest.sort_by(|a, b| {
+        let name = |m: &DocMemo| name_of(&m.path).to_lowercase();
+        name(a).cmp(&name(b)).then_with(|| a.path.cmp(&b.path)).then(a.line.cmp(&b.line)).then(a.id.cmp(&b.id))
+    });
+    out.extend(rest.into_iter().map(|memo| Card { memo, front: false, lost: false }));
+    out
 }
 
-/// A memo of another file of the group, as the panel lists it.
-#[derive(Clone, Debug, PartialEq)]
-enum Other {
-    /// A Markdown file's memo; `line` none when its paragraph is gone.
-    Memo { id: u64, line: Option<usize>, quote: String, text: String, created: String },
-    /// A workbook's cell comment.
-    Comment { sheet: usize, cell: String, place: String, author: String, text: String },
-}
+/// The most comments a workbook of the group lists.
+const COMMENTS_MAX: usize = 100;
 
-/// The most memos a file of the group lists.
-const OTHERS_MAX: usize = 100;
-
-/// The group's other files with memos (the tabs other than the one in front, in tab order): each
-/// one's document uid, name and memos. SQL and text files have none.
-fn others(app: &mut SheetApp) -> Vec<(u64, String, Vec<Other>)> {
+/// The cell comments of the group's other workbooks (the windows other than the one in front, in
+/// order).
+fn group_comments(app: &SheetApp) -> Vec<Comment> {
     let active = app.session.active().map(|d| d.uid);
     let mut uids: Vec<u64> = Vec::new();
     for w in app.session.windows() {
@@ -276,166 +329,146 @@ fn others(app: &mut SheetApp) -> Vec<(u64, String, Vec<Other>)> {
     let mut out = Vec::new();
     for uid in uids {
         let Some(d) = app.session.documents().iter().find(|d| d.uid == uid) else { continue };
-        let name = d.display_title();
-        match d.text_kind() {
-            Some(TextKind::Markdown) => {
-                let Some(path) = d.path.clone() else { continue };
-                let text = d.wb.sheet(0).and_then(|sh| sh.document.as_ref()).map(|doc| doc.text.clone()).unwrap_or_default();
-                let items: Vec<Other> = placed(app, &path, &text)
-                    .into_iter()
-                    .map(|(m, line)| {
-                        // A link says where it goes.
-                        let text = if m.text.is_empty() && !m.link.is_empty() { format!("→ {}", name_of(&m.link)) } else { m.text };
-                        Other::Memo { id: m.id, line, quote: m.quote, text, created: m.created }
-                    })
-                    .collect();
-                out.push((uid, name, items));
-            }
-            None => {
-                let mut items = Vec::new();
-                for (i, sh) in d.wb.sheets.iter().enumerate() {
-                    for (cell, c) in sh.comments.iter() {
-                        let place = format!("{}!{}", sh.name, cell.a1());
-                        items.push(Other::Comment { sheet: i, cell: cell.a1(), place, author: c.author.clone(), text: c.text.clone() });
-                    }
-                }
-                out.push((uid, name, items));
-            }
-            Some(_) => {}
+        if d.text_kind().is_some() {
+            continue;
         }
-    }
-    out.retain(|(_, _, items)| !items.is_empty());
-    for (_, _, items) in &mut out {
-        items.truncate(OTHERS_MAX);
+        let name = d.display_title();
+        let mut items = Vec::new();
+        for (sheet, sh) in d.wb.sheets.iter().enumerate() {
+            for (cell, c) in sh.comments.iter() {
+                items.push(Comment { uid, name: name.clone(), sheet, cell: cell.a1(), text: c.text.clone() });
+            }
+        }
+        items.truncate(COMMENTS_MAX);
+        out.extend(items);
     }
     out
 }
 
-/// The group's other files' memos, under their names; a click on one goes there.
-fn group(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
-    let lang = app.ui.language;
-    let files = others(app);
-    if files.is_empty() {
-        return;
-    }
-    ui.add_space(10.0);
-    ui.separator();
-    ui.label(egui::RichText::new(lang.tr("Other files of the group")).font(theme::ui_font(12.0)).color(t.text_dim));
-    ui.add_space(4.0);
-    let mut chosen = None;
-    for (uid, name, items) in &files {
-        file_header(ui, t, name, Some(items.len()), false);
-        for item in items {
-            let (head, body, lost) = match item {
-                Other::Memo { line, quote, text, created, .. } => (format!("“{}”  {created}", plain_quote(quote)), text.clone(), line.is_none()),
-                Other::Comment { place, author, text, .. } => (format!("{place}  {author}"), text.clone(), false),
-            };
-            let resp = egui::Frame::new()
-                .fill(t.window)
-                .stroke(Stroke::new(1.0, t.ribbon_border))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let mut job = egui::text::LayoutJob::default();
-                    if lost {
-                        let lost = format!("{}  ", lang.tr("Paragraph not found:"));
-                        job.append(&lost, 0.0, egui::TextFormat::simple(theme::ui_font(11.0), t.danger));
-                    }
-                    job.append(&head, 0.0, egui::TextFormat::simple(theme::ui_font(11.0), t.text_dim));
-                    job.wrap.max_width = ui.available_width();
-                    job.wrap.max_rows = 1;
-                    ui.add(egui::Label::new(job).selectable(false));
-                    let mut text = egui::text::LayoutJob::simple(body.clone(), theme::ui_font(12.5), t.text, ui.available_width());
-                    text.wrap.max_rows = 3;
-                    ui.add(egui::Label::new(text).selectable(false));
-                })
-                .response
-                .interact(Sense::click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &body));
-            if resp.on_hover_text(lang.tr("Go there")).clicked() {
-                chosen = Some((*uid, item.clone()));
-            }
-            ui.add_space(4.0);
+/// One memo's card: its file's name with a bin at its right, then what it says (a link: the file it
+/// goes to; a memo whose paragraph is gone: dimmed). Returns what a click on it asked.
+fn memo_box(ui: &mut Ui, t: &Tokens, card: &Card, picked: bool, armed: bool) -> Option<Ask> {
+    let m = &card.memo;
+    let mut bin = None;
+    let name = name_of(&m.path);
+    // Waiting for the bin's second click: outlined red; the memo picked last: in the accent colour.
+    let outline = if armed { Some(t.danger) } else { picked.then_some(t.accent) };
+    let resp = card_box(ui, t, (name, card.front, outline), Some((m.id, armed, &mut bin)), |ui, width| {
+        if m.link.is_empty() {
+            body(ui, &m.text, if card.lost { t.text_dim } else { t.text }, width);
+        } else {
+            let (r, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+            let icon = Rect::from_center_size(pos2(r.left() + 7.0, r.center().y), vec2(12.0, 12.0));
+            icons::paint(ui.painter(), icon, Icon::Link, t.accent);
+            let font = theme::ui_font(13.0);
+            let shown = crate::file_tabs::fit(ui, name_of(&m.link), &font, (r.right() - icon.right() - 6.0).max(10.0));
+            ui.painter().text(pos2(icon.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown, font, t.accent_text);
         }
-        ui.add_space(4.0);
-    }
-    if let Some((uid, item)) = chosen {
-        go_to(app, uid, &item);
+    });
+    let label = if m.link.is_empty() { m.text.clone() } else { name_of(&m.link).to_string() };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    match bin {
+        Some(b) => Some(if b { Ask::Delete(m.id, m.path.clone()) } else { Ask::Arm(m.id) }),
+        None if resp.clicked() => {
+            Some(if m.link.is_empty() { Ask::Edit(m.clone(), (card.front && !card.lost).then_some(m.line)) } else { Ask::Open(m.link.clone()) })
+        }
+        None => None,
     }
 }
 
-/// Goes to another file's memo: its tab comes to the front, at the memo's paragraph (picked) or
-/// on the comment's cell.
-fn go_to(app: &mut SheetApp, uid: u64, item: &Other) {
-    let Some(window) = app.session.doc_window(uid) else { return };
+/// What a memo or comment says, wrapped to `width`, at most a few lines.
+fn body(ui: &mut Ui, text: &str, color: egui::Color32, width: f32) {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), theme::ui_font(13.0), color, width);
+    job.wrap.max_rows = 6;
+    let galley = ui.painter().layout_job(job);
+    let (r, _) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::hover());
+    ui.painter().galley(r.min, galley, color);
+}
+
+/// A card of the panel: its file's icon and name (`front`: the file in front, in the accent
+/// colour), with a bin at the right when `bin` is given (the memo's id, whether it waits for its
+/// second click, and where to say it was clicked: `true` on the second), then `add`'s content;
+/// outlined in `outline`'s colour when given. Its response is a click on it elsewhere than on
+/// the bin.
+fn card_box(
+    ui: &mut Ui,
+    t: &Tokens,
+    (name, front, outline): (&str, bool, Option<egui::Color32>),
+    bin: Option<(u64, bool, &mut Option<bool>)>,
+    add: impl FnOnce(&mut Ui, f32),
+) -> egui::Response {
+    let lang = crate::i18n::current(ui.ctx());
+    let stroke = outline.map_or(Stroke::new(1.0, t.ribbon_border), |c| Stroke::new(1.5, c));
+    let resp = ui
+        .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+            egui::Frame::new().fill(t.window).stroke(stroke).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let width = ui.available_width();
+                let (row, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+                let icon = Rect::from_center_size(pos2(row.left() + 7.0, row.center().y), vec2(14.0, 14.0));
+                icons::paint(ui.painter(), icon, crate::file_tabs::path_icon(name), if front { t.accent } else { t.text_dim });
+                let right = if bin.is_some() { row.right() - 26.0 } else { row.right() };
+                let font = theme::ui_bold(12.0);
+                let shown = crate::file_tabs::fit(ui, name, &font, (right - icon.right() - 8.0).max(20.0));
+                ui.painter().text(
+                    pos2(icon.right() + 6.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    shown,
+                    font,
+                    if front { t.text } else { t.text_dim },
+                );
+                if let Some((id, armed, clicked)) = bin {
+                    let at = Rect::from_center_size(pos2(row.right() - 10.0, row.center().y), vec2(22.0, 20.0));
+                    let b = ui.interact(at, ui.scope_id().with(("monun.memo_bin", id)), Sense::click());
+                    b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, lang.tr("Delete")));
+                    let ink = if armed {
+                        ui.painter().rect_filled(at, 4.0, t.danger);
+                        egui::Color32::WHITE
+                    } else if b.hovered() {
+                        ui.painter().rect_filled(at, 4.0, t.hover);
+                        t.danger
+                    } else {
+                        t.text_dim
+                    };
+                    paint_bin(ui.painter(), Rect::from_center_size(at.center(), vec2(14.0, 14.0)), ink);
+                    if b.clicked() {
+                        *clicked = Some(armed);
+                    }
+                }
+                ui.add_space(4.0);
+                add(ui, width);
+            });
+        })
+        .response;
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.add_space(6.0);
+    resp
+}
+
+/// A bin, in `rect` (14 points square): its lid and handle, its body with two lines down it.
+fn paint_bin(p: &egui::Painter, rect: Rect, c: egui::Color32) {
+    let at = |x: f32, y: f32| pos2(rect.left() + x * rect.width() / 14.0, rect.top() + y * rect.height() / 14.0);
+    let line = Stroke::new(1.3, c);
+    p.line_segment([at(1.5, 3.5), at(12.5, 3.5)], line);
+    p.line(vec![at(5.0, 3.5), at(5.5, 1.5), at(8.5, 1.5), at(9.0, 3.5)], line);
+    p.line(vec![at(3.0, 4.5), at(4.0, 13.0), at(10.0, 13.0), at(11.0, 4.5)], line);
+    p.line_segment([at(6.0, 6.5), at(6.0, 11.0)], Stroke::new(1.0, c));
+    p.line_segment([at(8.0, 6.5), at(8.0, 11.0)], Stroke::new(1.0, c));
+}
+
+/// Goes to another workbook's comment: its tab comes to the front, on the comment's cell.
+fn go_to(app: &mut SheetApp, c: &Comment) {
+    let Some(window) = app.session.doc_window(c.uid) else { return };
     app.run_or_alert("window.activate", json!({"window": window}));
     app.follow_active_window();
-    if app.session.active().map(|d| d.uid) != Some(uid) {
+    if app.session.active().map(|d| d.uid) != Some(c.uid) {
         return;
     }
-    match item {
-        Other::Memo { id, line, .. } => {
-            app.memos.picked = Some(*id);
-            // The document shows its paragraph once it has been laid out.
-            if let Some(line) = line {
-                crate::doc_view::show_line_later(app, (uid, 0), *line);
-            }
-        }
-        Other::Comment { sheet, cell, .. } => {
-            app.run_or_alert("sheet.activate", json!({"sheet": sheet}));
-            app.run_or_alert("selection.set", json!({"cell": cell}));
-            app.grid.ensure_visible = true;
-        }
-    }
-}
-
-/// The memos of the Markdown file (or a workbook's document tab) in front.
-fn this_document(app: &mut SheetApp, ui: &mut Ui) {
-    let lang = app.ui.language;
-    let t = Tokens::get(ui.ctx());
-    let path = match memo_file(app) {
-        Ok(path) => path,
-        Err(unsaved) => {
-            let note = if unsaved { "Save the file to put memos on its paragraphs." } else { "No memos in this document yet." };
-            ui.label(egui::RichText::new(lang.tr(note)).italics());
-            return;
-        }
-    };
-    let text = live_text(app);
-    let memos = placed(app, &path, &text);
-    ui.label(
-        egui::RichText::new(lang.tr("Right-click a paragraph in View or Side by Side to put a memo on it."))
-            .font(theme::ui_font(12.0))
-            .color(t.text_dim),
-    );
-    ui.add_space(6.0);
-    let mut act = None;
-    if memos.is_empty() {
-        ui.label(egui::RichText::new(lang.tr("No memos in this document yet.")).italics());
-    }
-    for (m, at) in &memos {
-        memo_card(app, ui, &t, m, *at, &mut act);
-    }
-    match act {
-        Some(Act::Go(id, line)) => {
-            app.memos.picked = Some(id);
-            crate::doc_view::go_to_line(app, line);
-        }
-        Some(Act::Open(to)) => open_link(app, &to),
-        Some(Act::Edit(m)) => {
-            app.memos.picked = Some(m.id);
-            write(app, Draft { id: Some(m.id), path: m.path, line: m.line, quote: m.quote, text: m.text, focus: true });
-        }
-        Some(Act::Delete(id, path)) => {
-            app.memos.deleting = None;
-            delete(app, id, &path);
-        }
-        None => {}
-    }
+    app.run_or_alert("sheet.activate", json!({"sheet": c.sheet}));
+    app.run_or_alert("selection.set", json!({"cell": c.cell}));
+    app.grid.ensure_visible = true;
 }
 
 /// Keeps the memo being written: a new one, or the text of the one changed.
@@ -466,16 +499,6 @@ fn save_draft(app: &mut SheetApp) {
     }
 }
 
-/// A card's frame: picked ones outlined in the accent colour.
-fn card(ui: &mut Ui, t: &Tokens, picked: bool, add: impl FnOnce(&mut Ui)) {
-    let stroke = if picked { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.ribbon_border) };
-    egui::Frame::new().fill(t.window).stroke(stroke).corner_radius(6.0).inner_margin(8).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add(ui);
-    });
-    ui.add_space(6.0);
-}
-
 /// A paragraph's words as the panel quotes them: without the Markdown marks its line starts with (a
 /// heading's #, a list's - or 1., a task's [ ], a quote's >), a table row's cells between dots.
 pub fn plain_quote(quote: &str) -> String {
@@ -503,86 +526,6 @@ pub fn plain_quote(quote: &str) -> String {
         s.trim_matches('|').split('|').map(str::trim).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" · ")
     } else {
         s.to_string()
-    }
-}
-
-/// The paragraph a memo is on, quoted, or that it was lost.
-fn quote_line(ui: &mut Ui, t: &Tokens, lang: crate::i18n::Language, quote: &str, lost: bool) -> egui::Response {
-    let quote = plain_quote(quote);
-    let shown = if quote.is_empty() { "…".to_string() } else { format!("“{quote}”") };
-    let mut job = egui::text::LayoutJob::default();
-    if lost {
-        let lost = format!("{}  ", lang.tr("Paragraph not found:"));
-        job.append(&lost, 0.0, egui::TextFormat::simple(theme::ui_font(11.5), t.danger));
-    }
-    job.append(&shown, 0.0, egui::TextFormat::simple(theme::ui_font(11.5), t.text_dim));
-    job.wrap.max_width = ui.available_width();
-    job.wrap.max_rows = 2;
-    ui.add(egui::Label::new(job).sense(Sense::click()))
-}
-
-fn memo_card(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, m: &DocMemo, at: Option<usize>, act: &mut Option<Act>) {
-    let lang = app.ui.language;
-    let picked = app.memos.picked == Some(m.id);
-    let deleting = app.memos.deleting == Some(m.id);
-    let mut confirm = None;
-    card(ui, t, picked, |ui| {
-        let quote = quote_line(ui, t, lang, &m.quote, at.is_none());
-        if let Some(line) = at {
-            if quote.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if quote.on_hover_text(lang.tr("Go to the paragraph")).clicked() {
-                *act = Some(Act::Go(m.id, line));
-            }
-        }
-        ui.add_space(2.0);
-        // A link: the file it goes to, a click away.
-        if !m.link.is_empty() {
-            let name = name_of(&m.link);
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name));
-            let icon = Rect::from_center_size(pos2(r.left() + 7.0, r.center().y), vec2(12.0, 12.0));
-            icons::paint(ui.painter(), icon, Icon::Link, t.accent);
-            let font = theme::ui_font(13.0);
-            let shown = crate::file_tabs::fit(ui, name, &font, (r.right() - icon.right() - 6.0).max(10.0));
-            ui.painter().text(pos2(icon.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown, font, t.accent_text);
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.on_hover_text(&m.link).clicked() {
-                *act = Some(Act::Open(m.link.clone()));
-            }
-        }
-        if !m.text.is_empty() {
-            ui.add(egui::Label::new(egui::RichText::new(&m.text).font(theme::ui_font(13.0)).color(t.text)).wrap());
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&m.created).font(theme::ui_font(11.0)).color(t.text_dim));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if deleting {
-                    if ui.small_button(lang.tr("Cancel")).clicked() {
-                        confirm = Some(false);
-                    }
-                    if ui.small_button(egui::RichText::new(lang.tr("Delete")).color(t.danger)).clicked() {
-                        *act = Some(Act::Delete(m.id, m.path.clone()));
-                    }
-                } else {
-                    if ui.small_button(lang.tr("Delete")).clicked() {
-                        confirm = Some(true);
-                    }
-                    if ui.small_button(lang.tr("Edit")).clicked() {
-                        *act = Some(Act::Edit(m.clone()));
-                    }
-                }
-            });
-        });
-    });
-    match confirm {
-        Some(true) => app.memos.deleting = Some(m.id),
-        Some(false) => app.memos.deleting = None,
-        None => {}
     }
 }
 
@@ -708,10 +651,9 @@ pub(crate) fn draw_marks(ui: &mut Ui, lines: &[(usize, Rect)], marks: &[(u64, us
 /// The longest preview of a memo, in lines; the window shows the rest.
 const PREVIEW_ROWS: usize = 12;
 
-/// A memo mark's preview while the pointer is on it: its memos on a note above the pointer (the
-/// line it marks stays in sight), in the marks' amber, and that a click opens them to change.
+/// A memo mark's preview while the pointer is on it: its memos, nothing else, on a note above the
+/// pointer (the line it marks stays in sight) in the marks' amber.
 fn preview(ctx: &egui::Context, t: &Tokens, id: egui::Id, texts: &[&str], at: egui::Pos2) {
-    let lang = crate::i18n::current(ctx);
     let fill = if t.dark { egui::Color32::from_rgb(0x3A, 0x2C, 0x0C) } else { egui::Color32::from_rgb(0xFF, 0xF7, 0xDC) };
     egui::Area::new(id).order(egui::Order::Tooltip).interactable(false).pivot(Align2::LEFT_BOTTOM).fixed_pos(at + vec2(-12.0, -14.0)).show(
         ctx,
@@ -724,13 +666,6 @@ fn preview(ctx: &egui::Context, t: &Tokens, id: egui::Id, texts: &[&str], at: eg
                 .shadow(ui.style().visuals.popup_shadow)
                 .show(ui, |ui| {
                     ui.set_max_width(360.0);
-                    ui.horizontal(|ui| {
-                        let (icon, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        icons::paint(ui.painter(), icon, Icon::Comment, MARK);
-                        let head = if texts.len() > 1 { format!("{} {}", lang.tr("Memo"), texts.len()) } else { lang.tr("Memo").to_string() };
-                        ui.label(egui::RichText::new(head).font(theme::ui_bold(12.0)).color(MARK));
-                    });
-                    ui.add_space(2.0);
                     for (i, text) in texts.iter().enumerate() {
                         if i > 0 {
                             ui.separator();
@@ -739,8 +674,6 @@ fn preview(ctx: &egui::Context, t: &Tokens, id: egui::Id, texts: &[&str], at: eg
                         job.wrap.max_rows = PREVIEW_ROWS;
                         ui.add(egui::Label::new(job).selectable(false));
                     }
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(lang.tr("Click to change it.")).font(theme::ui_font(11.0)).color(t.text_dim));
                 });
         },
     );

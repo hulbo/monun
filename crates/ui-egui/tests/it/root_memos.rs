@@ -232,10 +232,9 @@ fn a_change_made_outside_is_taken_and_the_same_memos_are_left_as_they_are() {
     run(&mut h, "project.reload", json!({}));
     assert!(h.query_by_label("Theirs").is_some(), "read again");
     assert_eq!(in_root(h.state()).len(), 2);
-    // Saved as it was: the same memos, so the file stays as git has it. (A memo card's Edit, in the
-    // panel on the right, not the document's.)
-    let edit = h.get_all_by_label("Edit").map(|n| n.rect().left()).fold(f32::MIN, f32::max);
-    h.get_all_by_label("Edit").find(|n| n.rect().left() == edit).unwrap().click();
+    // Saved as it was: the same memos, so the file stays as git has it. (Its card in the panel opens
+    // it in the memo window.)
+    h.get_by_role_and_label(Role::Button, "Theirs").click();
     h.run_steps(3);
     h.get_by_label("Save").click();
     h.run_steps(3);

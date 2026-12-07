@@ -1962,7 +1962,7 @@ const MORE: &[(&str, &str)] = &[
     ("New Memo", "새 메모"),
     ("Edit Memo", "메모 수정"),
     ("Delete this memo?", "이 메모를 지울까요?"),
-    ("Click to change it.", "클릭하면 수정합니다."),
+    ("No memos yet.", "메모가 없습니다."),
     ("Save the file to put memos on its paragraphs.", "파일을 저장하면 문단에 메모를 달 수 있습니다."),
     ("Right-click a paragraph in View or Side by Side to put a memo on it.", "보기·나란히 화면에서 문단을 오른쪽 클릭하면 메모를 달 수 있습니다."),
     ("Paragraph not found:", "문단을 찾을 수 없음:"),
