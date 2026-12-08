@@ -72,6 +72,7 @@ impl SheetApp {
             match id {
                 "doc.view" | "view.zoom" | "view.zoom100" => self.remember_doc_view(),
                 "file.open" if result.get("alreadyOpen").is_none() => self.recall_doc_view(),
+                "file.new" => self.recall_doc_view(),
                 _ => {}
             }
         }
@@ -135,26 +136,27 @@ impl SheetApp {
             .or_else(|| crate::word_view::spread(self, uid))
             .or_else(|| crate::hwp_view::spread(self, uid))
             .unwrap_or(kept_spread);
-        let memory = crate::DocViewMemory { path, mode, fit_width: doc.fit_width, zoom: sh.zoom, line, spread };
+        let memory = crate::DocViewMemory { path, mode, fit_width: doc.fit_width, fit_kept: true, zoom: sh.zoom, line, spread };
         self.ui.doc_views.retain(|v| v.path != memory.path);
         self.ui.doc_views.insert(0, memory);
         self.ui.doc_views.truncate(crate::DOC_VIEWS_MAX);
     }
 
-    /// Shows a Markdown or text file just opened as it was last shown. In the Android app
-    /// ([`SheetApp::github`]) a Markdown file not shown yet shows with Fit Width: a phone's page is
-    /// narrow for a table at its own width.
+    /// Shows a Markdown or text file just opened (or made) as it was last shown. A Markdown file
+    /// not shown yet shows with Fit Width: its tables read better as wide as the page.
     fn recall_doc_view(&mut self) {
         let Some(d) = self.session.active().filter(|d| d.is_text_file()) else { return };
-        let Some(path) = d.path.clone() else { return };
         let markdown = d.text_kind() == Some(monun_engine::docs::TextKind::Markdown);
-        let Some(v) = self.ui.doc_views.iter().find(|v| v.path == path).cloned() else {
-            if markdown && self.github.is_some() {
+        let kept = d.path.as_ref().and_then(|path| self.ui.doc_views.iter().find(|v| &v.path == path)).cloned();
+        let Some(v) = kept else {
+            if markdown {
                 let _ = self.session.run("doc.view", json!({"fitWidth": true}));
             }
             return;
         };
-        let mut view = json!({"fitWidth": v.fit_width});
+        // Fit Width off kept before it was a Markdown file's own was only the old default.
+        let fit = v.fit_width || (markdown && !v.fit_kept);
+        let mut view = json!({"fitWidth": fit});
         if !v.mode.is_empty() {
             view["mode"] = json!(v.mode);
         }

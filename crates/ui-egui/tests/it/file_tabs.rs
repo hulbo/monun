@@ -343,7 +343,8 @@ fn a_markdown_file_opens_again_as_it_was_shown() {
     let path = path.to_string_lossy().into_owned();
     let mut h = harness(Session::new());
     h.state_mut().run("file.open", json!({"path": path})).unwrap();
-    h.state_mut().run("doc.view", json!({"mode": "edit", "fitWidth": true})).unwrap();
+    assert!(fit_width(&h), "a Markdown file not shown yet shows as wide as the page");
+    h.state_mut().run("doc.view", json!({"mode": "edit", "fitWidth": false})).unwrap();
     h.state_mut().run("view.zoom", json!({"percent": 130})).unwrap();
     h.run_steps(3);
     assert!(!h.state().session.active().unwrap().is_dirty(), "how it shows leaves the file as saved");
@@ -355,9 +356,46 @@ fn a_markdown_file_opens_again_as_it_was_shown() {
     let sh = d.wb.active().unwrap();
     let doc = sh.document.as_ref().unwrap();
     assert_eq!(doc.mode.map(|m| m.name()), Some("edit"), "the mode it had");
-    assert!(doc.fit_width, "Fit Width as it was");
+    assert!(!doc.fit_width, "Fit Width as it was: turned off");
     assert_eq!(sh.zoom, 130, "and the zoom");
     assert!(!d.is_dirty());
+    let _ = std::fs::remove_file(&path);
+}
+
+fn fit_width(h: &egui_kittest::Harness<'static, SheetApp>) -> bool {
+    let d = h.state().session.active().unwrap();
+    d.wb.active().and_then(|sh| sh.document.as_ref()).is_some_and(|doc| doc.fit_width)
+}
+
+#[test]
+fn markdown_shows_with_fit_width_kept_off_before_it_was_the_default() {
+    let path = std::env::temp_dir().join(format!("monun-doc-fit-{}.md", std::process::id()));
+    std::fs::write(
+        &path,
+        "# Notes
+
+| a | b |
+|---|---|
+| 1 | 2 |
+",
+    )
+    .unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let mut h = harness(Session::new());
+    // Remembered by an older 모눈, when Fit Width off was every Markdown file's default.
+    let older = monun_ui_egui::DocViewMemory { path: path.clone(), mode: "view".into(), zoom: 100, ..Default::default() };
+    h.state_mut().ui.doc_views.push(older);
+    h.state_mut().run("file.open", json!({"path": path})).unwrap();
+    h.run_steps(3);
+    assert!(fit_width(&h), "Fit Width on");
+    let d = h.state().session.active().unwrap();
+    assert_eq!(d.wb.active().unwrap().document.as_ref().unwrap().mode.map(|m| m.name()), Some("view"), "the rest as it was");
+    assert!(!d.is_dirty());
+    // A new Markdown document too, and nothing else.
+    h.state_mut().run("file.new", json!({"document": true})).unwrap();
+    assert!(fit_width(&h), "a new Markdown document");
+    h.state_mut().run("file.new", json!({"document": true, "kind": "sql"})).unwrap();
+    assert!(!fit_width(&h), "an SQL file has no tables to widen");
     let _ = std::fs::remove_file(&path);
 }
 

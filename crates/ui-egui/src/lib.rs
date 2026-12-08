@@ -192,6 +192,9 @@ pub struct DocViewMemory {
     /// `edit`, `split` or `view`; empty when never chosen.
     pub mode: String,
     pub fit_width: bool,
+    /// Kept since a Markdown file opens with Fit Width: before, its Fit Width off was the old
+    /// default, not a choice, and it opens with it on.
+    pub fit_kept: bool,
     pub zoom: u16,
     /// The first line in view (0-based), to read on from there; a PDF's first page in view.
     pub line: usize,
