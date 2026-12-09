@@ -15,9 +15,11 @@
 //! written in, and a band across the drawing left empty by lining up closes.
 //!
 //! An arrow bends clear of the frames of groups it doesn't join and of the nodes beside its ends,
-//! and a label another arrow runs through moves along its own arrow, out of the way. Labels wider
-//! than their nodes keep the nodes of a rank apart, as Mermaid's labels take room as nodes do, and
-//! an arrow into a node under another's label comes down beside the label.
+//! and a label another arrow runs through moves along its own arrow, out of the way. An arrow
+//! crossing ranks runs on straight past what is in them, bending only to get round a node, a frame
+//! or a label in its way, as few times as it can. Labels wider than their nodes keep the nodes of a
+//! rank apart, as Mermaid's labels take room as nodes do, and an arrow into a node under another's
+//! label comes down beside the label.
 //!
 //! An arrow from or to a group (`daily ==> monthly`) is laid out as one from its last node or to its
 //! first, and drawn from or to the group's frame.
@@ -63,8 +65,9 @@ const FRAME_GAP: f32 = 28.0;
 /// How far an arrow to its own node goes out of the node, and how far apart it leaves and comes back.
 const LOOP_OUT: f32 = 22.0;
 const LOOP_HALF: f32 = 20.0;
-/// The most an arrow crossing ranks is moved across the flow to run on straight.
-const STRAIGHTEN: f32 = 48.0;
+/// What a bend of an arrow crossing ranks costs it, against how far across the flow it goes: it
+/// takes a longer way round rather than bend once more.
+const BEND_COST: f32 = 1000.0;
 /// Between a node and the label of its arrow to itself, which sits on the loop's far stretch.
 const LOOP_LABEL_GAP: f32 = 8.0;
 /// Between an arrow to its own node and another arrow going into or out of the same side.
@@ -163,6 +166,7 @@ pub(super) fn relayout(graph: &Graph, layout: &mut Layout) -> bool {
     clear_labels(&mut layers);
     let mains = rank_mains(&layers);
     clear_groups(&mut layers, &mains);
+    straighten(&mut layers, &mains);
     let mut routes = Vec::with_capacity(layers.arrows.len());
     let mut lanes = 0;
     for (i, arrow) in layers.arrows.iter().enumerate() {
@@ -1157,12 +1161,8 @@ fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize) -> Route {
     for (n, mut stop) in stops.into_iter().enumerate() {
         let from = points.last().copied().unwrap_or(start);
         // A stand-in is this arrow's alone: one nearly in line with the arrow so far takes its line,
-        // rather than a kink smaller than a corner.
-        let through = arrow.path.get(n + 1).copied();
-        let near = (stop.cross - from.cross).abs() < PASS_GAP - 2.0;
-        if n < last_stop
-            && (near || (stop.cross - from.cross).abs() < STRAIGHTEN && through.is_some_and(|s| clear_line(layers, mains, s, from.cross)))
-        {
+        // rather than a kink smaller than a corner ([`straighten`] lined up the rest).
+        if n < last_stop && (stop.cross - from.cross).abs() < PASS_GAP - 2.0 {
             stop.cross = from.cross;
         }
         if n < last_stop && arrow.label.is_some() && arrow.label_at.is_some() && arrow.path.get(n + 1) == arrow.label_at.as_ref() {
@@ -1221,6 +1221,173 @@ fn clear_line(layers: &Layers, mains: &[f32], s: usize, cross: f32) -> bool {
     // Inside the frames it is in, still.
     let inside_own = item.groups.iter().filter_map(|g| layers.groups.get(*g)).all(|g| cross > g.frame[1] && cross < g.frame[3]);
     free_of_items && free_of_frames && inside_own
+}
+
+/// Runs each arrow crossing ranks as straight as it can through its stand-ins, bending only where
+/// something is in the way: each stand-in takes, of the places it could pass ([`free_at`]), the one
+/// that gives the arrow the fewest bends from its start to its end, then the shortest stretches
+/// across the flow, then the nearest to where lining up put it. A stand-in carrying a label stays.
+fn straighten(layers: &mut Layers, mains: &[f32]) {
+    for i in 0..layers.arrows.len() {
+        let Some(arrow) = layers.arrows.get(i).filter(|a| !a.back && !a.looped && a.path.len() > 2) else { continue };
+        let (Some(&first), Some(&last)) = (arrow.path.first(), arrow.path.last()) else { continue };
+        let inner: Vec<usize> = arrow.path.iter().skip(1).take(arrow.path.len() - 2).copied().collect();
+        let ends = (port_of(layers, first, i, true), port_of(layers, last, i, false));
+        let Some(places) = straight_places(layers, mains, &inner, ends) else { continue };
+        for (&s, cross) in inner.iter().zip(places) {
+            if let Some(item) = layers.items.get_mut(s) {
+                item.cross = cross;
+            }
+        }
+    }
+}
+
+/// The places across the flow [`straighten`] picks for `inner`, an arrow's stand-ins in order, the
+/// arrow leaving its start and coming into its end at `ends`: by dynamic programming over the
+/// stand-ins, each place costing a bend from the one before unless in line with it.
+fn straight_places(layers: &Layers, mains: &[f32], inner: &[usize], (start, end): (f32, f32)) -> Option<Vec<f32>> {
+    let now: Vec<f32> = inner.iter().map(|&s| layers.items.get(s).map(|it| it.cross)).collect::<Option<_>>()?;
+    // Where a stand-in may go: where it is, in line with either end, or just clear of something.
+    let mut xs: Vec<f32> = now.clone();
+    xs.extend([start, end]);
+    for &s in inner {
+        xs.extend(edges_near(layers, mains, s));
+    }
+    xs.retain(|x| x.is_finite());
+    xs.sort_by(f32::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    if xs.is_empty() || xs.len() * inner.len() > 100_000 {
+        return None;
+    }
+    let jog = |a: f32, b: f32| if (a - b).abs() < 0.5 { 0.0 } else { BEND_COST + (a - b).abs() };
+    let mut costs: Vec<Vec<f32>> = Vec::with_capacity(inner.len());
+    for (&s, &here) in inner.iter().zip(&now) {
+        let bands = layers.items.get(s).map(|it| label_bands(layers, it.rank)).unwrap_or_default();
+        // From the place before: in line (the same place) at no cost, else a bend and the way across.
+        let into: Vec<f32> = match costs.last() {
+            // A bend as it leaves its start costs a hair more: of two ways as short, it leaves its
+            // node straight and bends nearer the next, where arrows meeting at a node bend.
+            None => xs.iter().map(|&x| jog(start, x) + if (x - start).abs() < 0.5 { 0.0 } else { 0.5 }).collect(),
+            Some(prev) => {
+                let mut across = prev.clone();
+                for c in 1..xs.len() {
+                    if let (Some(&a), Some(&x0), Some(&x1)) = (across.get(c - 1), xs.get(c - 1), xs.get(c))
+                        && let Some(v) = across.get_mut(c)
+                    {
+                        *v = v.min(a + x1 - x0);
+                    }
+                }
+                for c in (0..xs.len().saturating_sub(1)).rev() {
+                    if let (Some(&b), Some(&x0), Some(&x1)) = (across.get(c + 1), xs.get(c), xs.get(c + 1))
+                        && let Some(v) = across.get_mut(c)
+                    {
+                        *v = v.min(b + x1 - x0);
+                    }
+                }
+                prev.iter().zip(&across).map(|(&same, &bent)| same.min(BEND_COST + bent)).collect()
+            }
+        };
+        let row = xs
+            .iter()
+            .zip(into)
+            .map(|(&x, cost)| {
+                let free = (x - here).abs() < 0.5 || free_at(layers, mains, (s, here), x, &bands);
+                if free { cost + (x - here).abs() * 0.001 } else { f32::INFINITY }
+            })
+            .collect();
+        costs.push(row);
+    }
+    // The cheapest place of the last stand-in, with the way into the end, then back to the first.
+    let last = costs.last()?;
+    let mut c = (0..xs.len()).filter(|&c| last.get(c).is_some_and(|v| v.is_finite())).min_by(|&a, &b| {
+        let total = |c: usize| last.get(c).copied().unwrap_or(f32::INFINITY) + xs.get(c).map_or(0.0, |&x| jog(x, end));
+        total(a).total_cmp(&total(b))
+    })?;
+    let mut picked = vec![*xs.get(c)?];
+    for row in costs.iter().rev().skip(1) {
+        let (next, x) = (c, *xs.get(c)?);
+        let step = |c0: usize| {
+            row.get(c0).copied().unwrap_or(f32::INFINITY) + if c0 == next { 0.0 } else { BEND_COST + xs.get(c0).map_or(0.0, |&x0| (x0 - x).abs()) }
+        };
+        c = (0..xs.len()).min_by(|&a, &b| step(a).total_cmp(&step(b)))?;
+        picked.push(*xs.get(c)?);
+    }
+    picked.reverse();
+    Some(picked)
+}
+
+/// Whether stand-in `s`, now at `here`, could pass at `cross` instead: clear of what is in its rank
+/// ([`clear_line`]), on the same side as now of its rank's nodes and of the frames there of groups it
+/// isn't in (passing a node on its other side, it would cross the node's arrows), and clear of
+/// `labels`, those over and under the nodes of its rank and of the ranks next to it ([`label_bands`]),
+/// which sit across the gaps it runs through.
+fn free_at(layers: &Layers, mains: &[f32], (s, here): (usize, f32), cross: f32, labels: &[(f32, f32)]) -> bool {
+    if !clear_line(layers, mains, s, cross) {
+        return false;
+    }
+    let Some(item) = layers.items.get(s) else { return false };
+    let Some(rank) = layers.ranks.get(item.rank) else { return false };
+    let nodes = rank
+        .iter()
+        .filter(|&&o| o != s)
+        .filter_map(|&o| layers.items.get(o))
+        .filter(|o| !o.stand_in || o.size.main > 0.0)
+        .all(|o| (o.cross < here) == (o.cross < cross));
+    let main = mains.get(item.rank).copied().unwrap_or(0.0);
+    let frames = layers
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(g, group)| !item.groups.contains(g) && main >= group.frame[0] && main <= group.frame[2])
+        .all(|(_, group)| (group.frame[1] < here) == (group.frame[1] < cross));
+    let clear_of_labels = labels.iter().all(|&(lo, hi)| cross <= lo || cross >= hi);
+    nodes && frames && clear_of_labels
+}
+
+/// Across the flow, the labels over and under the nodes of rank `r` and of the ranks next to it,
+/// with the room kept round a label: those an arrow through rank `r` passes, going on along the flow.
+fn label_bands(layers: &Layers, r: usize) -> Vec<(f32, f32)> {
+    let sides = [(r.checked_sub(1), 1usize), (Some(r), 0), (Some(r), 1), (r.checked_add(1), 0)];
+    let mut bands = Vec::new();
+    for (rank, side) in sides {
+        let Some(rank) = rank.and_then(|r| layers.ranks.get(r)) else { continue };
+        for o in rank.iter().filter_map(|&o| layers.items.get(o)) {
+            let reach = o.reach.get(side).copied().unwrap_or(0.0);
+            if reach > 0.0 {
+                bands.push((o.cross - reach - LABEL_CLEAR, o.cross + reach + LABEL_CLEAR));
+            }
+        }
+    }
+    bands
+}
+
+/// The places just clear of whatever stand-in `s` must keep clear of in its rank (its neighbours, the
+/// frames there, the labels it passes), where [`free_at`] changes.
+fn edges_near(layers: &Layers, mains: &[f32], s: usize) -> Vec<f32> {
+    // A hair further out, against rounding.
+    const HAIR: f32 = 0.01;
+    let Some(item) = layers.items.get(s) else { return Vec::new() };
+    let mut out = Vec::new();
+    for o in layers.ranks.get(item.rank).into_iter().flatten().filter(|&&o| o != s).filter_map(|&o| layers.items.get(o)) {
+        out.push(o.cross - o.size.cross / 2.0 - PASS_GAP - HAIR);
+        out.push(o.cross + o.size.cross / 2.0 + o.room + PASS_GAP + HAIR);
+    }
+    let main = mains.get(item.rank).copied().unwrap_or(0.0);
+    for (g, group) in layers.groups.iter().enumerate() {
+        let f = group.frame;
+        if main < f[0] || main > f[2] {
+            continue;
+        }
+        if item.groups.contains(&g) {
+            out.extend([f[1] + PASS_GAP, f[3] - PASS_GAP]);
+        } else {
+            out.extend([f[1] - PASS_GAP - HAIR, f[3] + PASS_GAP + HAIR]);
+        }
+    }
+    for (lo, hi) in label_bands(layers, item.rank) {
+        out.extend([lo - HAIR, hi + HAIR]);
+    }
+    out
 }
 
 /// Each label another arrow runs through moved along its own arrow's straight run to the nearest
@@ -1574,7 +1741,7 @@ fn back_route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize) -> Ro
             let beyond = layers
                 .items
                 .iter()
-                .filter(|it| (!it.stand_in || it.size.main > 0.0) && it.rank >= lo && it.rank <= hi)
+                .filter(|it| it.rank >= lo && it.rank <= hi)
                 .map(|it| it.cross + it.size.cross / 2.0 + it.room)
                 .chain(layers.groups.iter().filter(|g| g.frame[2] >= main_lo && g.frame[0] <= main_hi).map(|g| g.frame[3]))
                 .fold(f32::MIN, f32::max);
@@ -1760,7 +1927,7 @@ mod tests {
         (layout, ours)
     }
 
-    const SAMPLES: [&str; 18] = [
+    const SAMPLES: [&str; 19] = [
         "flowchart LR\n    U[\"업로드<br>로컬 NAS /share/files\"] -->|\"sendFile 배치<br>ECM 등록 · 로컬 삭제\"| E[\"ECM 문서\"]\n    E -->|\"ECM 자동 변환\"| P[\"PDF 변환본\"]\n    E -->|\"OCR 마스킹 배치<br>editDocument 버전업\"| M[\"마스킹본<br>ECM 최신 버전\"]\n    P -->|\"뷰어 주석 저장<br>changePdf\"| P2[\"주석 PDF\"]\n    M --> D1[\"downloadFile<br>/api/cmmn/file/{fileId}\"]\n    P2 --> D2[\"downloadPdfFile<br>/api/cmmn/file/{fileId}/pdf\"]",
         "flowchart LR\n    A[\"운영 레거시 DB\"] -->|\"1 시험 이관<br>공고 1개 사람 + 첨부 메타\"| B[\"개발 DB\"]\n    N[\"운영 레거시 NAS\"] -->|\"2 그 파일만 임시 복사\"| L[\"로컬 폴더\"]\n    B --> APP[\"3 로컬 isbm\"]\n    L --> APP\n    APP -->|\"4 해시 대조 · 이력 확인\"| X[\"5 같은 날 삭제\"]",
         "flowchart TD\n    A[시작] --> B{확인}\n    B -->|예| C[처리]\n    B -->|아니오| D[다시 보기]\n    D --> B",
@@ -1794,12 +1961,15 @@ mod tests {
         "flowchart TD\n    S((시작)) --> A(대기)\n    A -->|승인함 + 본인확인| B(승인)\n    A -->|승인하지 않음| C(거절)\n    B -->|취소 - 기록 즉시 삭제| C\n    C -->|다시 승인 - 본인확인 다시| B\n    B -->|보관기간 경과 - 기록 삭제| D(만료)\n    C --> E((끝))\n    D --> E",
         // The same as a state diagram.
         "stateDiagram-v2\n    [*] --> 대기\n    대기 --> 승인 : 승인함 + 본인확인\n    대기 --> 거절 : 승인하지 않음\n    승인 --> 거절 : 취소 - 기록 즉시 삭제\n    거절 --> 승인 : 다시 승인 - 본인확인 다시\n    승인 --> 만료 : 보관기간 경과 - 기록 삭제\n    거절 --> [*]\n    만료 --> [*]",
+        // Two arrows going down far, past a group, the nodes beside it and into another group.
+        "flowchart TB\n    S[(\"판매 기록<br>예전 표\")]\n    L[(\"발급 대장<br>DOC_LEDGER<br>옮겨 온 표\")]\n    C[\"공통 모듈<br>대장 읽기(5년 안)<br>규칙 일곱 가지\"]\n    subgraph PT[\"고객 — 내 서류 신청(예전 화면)\"]\n        direction TB\n        PS[\"판매 행<br>목록 쿼리\"]\n        PL[\"예전 행 붙이기<br>appendRows\"]\n        PV[\"한 목록에 모두<br>골라서 신청\"]\n        PW[\"신청 저장 POST /api/docs<br>applyLedger — 대장 다시 읽기\"]\n        PS --> PV\n        PL --> PV\n        PV --> PW\n    end\n    subgraph AD[\"관리자 — 대장 발급 /docs/ledger\"]\n        direction TB\n        AN[\"발급 이력<br>GET history\"]\n        AF[\"발급 창 — 대장 찾기<br>GET list\"]\n        AI[\"발급 정보 창<br>POST issue\"]\n        AN -->|\"발급\"| AF\n        AF --> AI\n    end\n    S --> PS\n    L --> C\n    C --> PL\n    C --> AI\n    L --> AF\n    PW --> P[(\"발급본<br>DOC_ISSUED\")]\n    AI --> P\n    P -->|\"대장 행이 있으면 · 본인 N / 대리 Y\"| H[(\"연결 이력<br>DOC_LINK\")]\n    P -->|\"연결 행 없음\"| CI[\"예전 발급 관리<br>판매 발급만\"]\n    H -->|\"연결 행 있음\"| AN",
     ];
 
     const GROUP_AND_DECISION: usize = 9;
     const TWO_COLUMNS: usize = 10;
     const DECISION_FIRST: usize = 13;
     const ANSWERS_IN_GROUPS: usize = 15;
+    const LONG_ARROWS: usize = 18;
 
     fn meet(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[2] - 0.5 && b[0] < a[2] - 0.5 && a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5
@@ -1892,6 +2062,34 @@ mod tests {
                     assert!(near, "{source}: {} -> {} ends on {id}", e.from, e.to);
                 }
             }
+        }
+    }
+
+    /// How many times `points` turn.
+    fn bends(points: &[(f32, f32)]) -> usize {
+        points
+            .windows(3)
+            .filter(|w| {
+                let [a, b, c] = w else { return false };
+                ((b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)).abs() > 0.5
+            })
+            .count()
+    }
+
+    #[test]
+    fn an_arrow_crossing_ranks_bends_only_where_something_is_in_the_way() {
+        // Beside the node of the rank it passes, it runs on straight.
+        let (layout, ours) = laid(SAMPLES[4]);
+        assert!(ours);
+        let e = layout.edges.iter().find(|e| e.from == "A" && e.to == "C").unwrap();
+        assert_eq!(bends(&e.points), 0, "{:?}", e.points);
+        // Past a group and the nodes beside it into another group: once round a node or a frame in
+        // its way, and into its node (two turns each).
+        let (layout, ours) = laid(SAMPLES[LONG_ARROWS]);
+        assert!(ours);
+        for (from, to) in [("L", "AF"), ("C", "AI")] {
+            let e = layout.edges.iter().find(|e| e.from == from && e.to == to).unwrap();
+            assert!(bends(&e.points) <= 4, "{from} -> {to} bends {} times: {:?}", bends(&e.points), e.points);
         }
     }
 
