@@ -2,6 +2,15 @@
 use super::Blob;
 use super::font_fallback::{cjk_hangul_bold, load_fallback};
 use super::{Arc, Color32, FontData, FontDefinitions, FontFamily, FontId};
+use egui::epaint::text::{FontVariationAxis, Tag};
+
+/// Android's interface font. It is variable (weight, width, italic): [`set_style`] draws the bold
+/// and italic roles from it at their weight and slant, as Android has no bold or italic file.
+/// Without it the app drew its Latin in egui's own light face, which has no bold.
+const ANDROID_SANS: &str = "/system/fonts/Roboto-Regular.ttf";
+
+/// The weight a variable face is set to for bold text (CSS `bold`).
+const BOLD_WEIGHT: f32 = 700.0;
 
 /// The light or dark value of a colour, by mode.
 pub(super) fn pick<T>(dark: bool, light: T, dark_value: T) -> T {
@@ -225,6 +234,7 @@ pub(super) fn candidates(role: &str) -> Vec<(String, u32)> {
             add("/usr/share/fonts/google-noto/NotoSans-Regular.ttf".into(), 0);
             add("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf".into(), 0);
             add("/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf".into(), 0);
+            add(ANDROID_SANS.into(), 0);
         }
         "ui-bold" => {
             add(format!("{mac_sys}/HelveticaNeue.ttc"), 1);
@@ -235,6 +245,7 @@ pub(super) fn candidates(role: &str) -> Vec<(String, u32)> {
             add("/usr/share/fonts/google-noto/NotoSans-Bold.ttf".into(), 0);
             add("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf".into(), 0);
             add("/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf".into(), 0);
+            add(ANDROID_SANS.into(), 0);
         }
         "cell" | "cell-bold" | "cell-italic" | "cell-bold-italic" => {
             let (carlito, calibri_win, calibri_mac, arial_mac, arial_win, lib, dejavu) = match role {
@@ -286,6 +297,7 @@ pub(super) fn candidates(role: &str) -> Vec<(String, u32)> {
             }
             add(format!("/usr/share/fonts/liberation-sans-fonts/{lib}"), 0);
             add(format!("/usr/share/fonts/dejavu-sans-fonts/{dejavu}"), 0);
+            add(ANDROID_SANS.into(), 0);
         }
         "serif" => {
             add(format!("{mac_sup}/Times New Roman.ttf"), 0);
@@ -441,6 +453,7 @@ pub(super) fn font_definitions_impl(language: crate::i18n::Language, used: &[Str
     bind_cell_fallback(&mut fonts, &fallback);
     if system {
         bind_hangul_bold(&mut fonts, &fallback);
+        bind_styled_fallbacks(&mut fonts, &fallback);
     }
     bind_doc_code(&mut fonts);
     // Default proportional text in widgets uses the UI font.
@@ -453,11 +466,22 @@ pub(super) fn font_definitions_impl(language: crate::i18n::Language, used: &[Str
     crate::fonts::set_bound(bound);
     crate::fonts::set_synthetic_bold(synthetic_bold);
     // Bold interface text with no bold face of its own, for Latin or for Hangul, is thickened
-    // where documents draw it.
-    let ui_bold = fonts.families.get(&FontFamily::Name(UI_BOLD.into()));
-    let has = |key: &str| ui_bold.is_some_and(|chain| chain.iter().any(|k| k == key));
-    crate::fonts::set_ui_bold_synthetic(system && !(has(&format!("sys-{UI_BOLD}")) && has("sys-cjk-hangul-bold")));
+    // where documents draw it. Its Latin face must draw bold, and so must a Hangul face ahead of
+    // the regular ones: Malgun Gothic Bold, or the bold copy of a variable CJK face (Android's).
+    let ui_bold = fonts.families.get(&FontFamily::Name(UI_BOLD.into())).cloned().unwrap_or_default();
+    let latin = ui_bold.iter().any(|k| *k == format!("sys-{UI_BOLD}") && draws_bold(&fonts, k));
+    let hangul = ui_bold.iter().any(|k| (k == "sys-cjk-hangul-bold" || k.starts_with("sys-cjk-") && k.ends_with("+b")) && draws_bold(&fonts, k));
+    crate::fonts::set_ui_bold_synthetic(system && !(latin && hangul));
     fonts
+}
+
+/// Whether the font set's face `key` draws bold: a bold face, or a variable one set to a bold
+/// weight ([`set_style`]). Android's Roboto, a regular face where it isn't variable, doesn't.
+fn draws_bold(fonts: &FontDefinitions, key: &str) -> bool {
+    use skrifa::MetadataProvider as _;
+    let Some(fd) = fonts.font_data.get(key) else { return false };
+    let set_bold = fd.tweak.coords.as_ref().iter().any(|(tag, weight)| *tag == Tag::new(b"wght") && *weight >= 600.0);
+    set_bold || skrifa::FontRef::from_index(fd.bytes(), fd.index).is_ok_and(|face| face.attributes().weight.value() >= 600.0)
 }
 
 /// Builds one role family's chain: the loaded system face (or its role fallback), egui's bundled
@@ -482,6 +506,7 @@ fn build_role_chain(
         if cfg!(target_os = "macos") && role == UI_BOLD {
             fd.tweak.hinting = Some(false);
         }
+        set_style(&mut fd, role);
         let key = format!("sys-{role}");
         fonts.font_data.insert(key.clone(), Arc::new(fd));
         chain.push(key);
@@ -518,6 +543,77 @@ fn bind_hangul_bold(fonts: &mut FontDefinitions, fallback: &[String]) {
     if let Some(chain) = fonts.families.get_mut(&FontFamily::Name(UI_BOLD.into())) {
         let at = chain.iter().position(|k| *k == cell_key || fallback.contains(k)).unwrap_or(chain.len());
         chain.insert(at, key);
+    }
+}
+
+/// Whether a role draws its text bold, and italic.
+fn role_style(role: &str) -> (bool, bool) {
+    match role {
+        UI_BOLD | CELL_BOLD => (true, false),
+        CELL_ITALIC => (false, true),
+        CELL_BOLD_ITALIC => (true, true),
+        _ => (false, false),
+    }
+}
+
+/// Where a variable face with `axes` is set for bold or italic text: its weight axis at
+/// [`BOLD_WEIGHT`] and its italic axis on, each within the axis's range. Nothing for a static
+/// face (it is the weight it is), nor for regular text (the face's own default).
+fn styled_coords(axes: &[FontVariationAxis], bold: bool, italic: bool) -> Vec<(Tag, f32)> {
+    let within = |value: f32, axis: &FontVariationAxis| value.max(axis.range.min).min(axis.range.max);
+    axes.iter()
+        .filter_map(|axis| {
+            if bold && axis.tag == Tag::new(b"wght") {
+                Some((axis.tag, within(BOLD_WEIGHT, axis)))
+            } else if italic && axis.tag == Tag::new(b"ital") {
+                Some((axis.tag, within(1.0, axis)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Sets a role's face to the role's weight and slant if it is a variable face (Android's Roboto).
+fn set_style(fd: &mut FontData, role: &str) {
+    let (bold, italic) = role_style(role);
+    for (tag, value) in styled_coords(&fd.variation_axes(), bold, italic) {
+        fd.tweak.coords.push(tag, value);
+    }
+}
+
+/// Puts in each bold or italic role, ahead of the script fallbacks, a copy of every variable
+/// fallback face set to the role's weight and slant (sharing the file's bytes). Android's
+/// Noto Sans CJK is its only Hangul face, variable and with no bold file beside it: without the
+/// copy a bold heading's Hangul came out regular there.
+fn bind_styled_fallbacks(fonts: &mut FontDefinitions, fallback: &[String]) {
+    for role in [UI_BOLD, CELL_BOLD, CELL_ITALIC, CELL_BOLD_ITALIC] {
+        let (bold, italic) = role_style(role);
+        let mut copies: Vec<String> = Vec::new();
+        for key in fallback {
+            let Some(data) = fonts.font_data.get(key) else { continue };
+            let coords = styled_coords(&data.variation_axes(), bold, italic);
+            if coords.is_empty() {
+                continue;
+            }
+            // Named by what it is set to, so the bold and the bold italic roles of a face with no
+            // italic axis share one copy.
+            let wght = coords.iter().any(|(tag, _)| *tag == Tag::new(b"wght"));
+            let ital = coords.iter().any(|(tag, _)| *tag == Tag::new(b"ital"));
+            let copy_key = format!("{key}+{}{}", if wght { "b" } else { "" }, if ital { "i" } else { "" });
+            if !fonts.font_data.contains_key(&copy_key) {
+                let mut fd = (**data).clone();
+                for (tag, value) in coords {
+                    fd.tweak.coords.push(tag, value);
+                }
+                fonts.font_data.insert(copy_key.clone(), Arc::new(fd));
+            }
+            copies.push(copy_key);
+        }
+        if let Some(chain) = fonts.families.get_mut(&FontFamily::Name(role.into())) {
+            let at = chain.iter().position(|k| fallback.contains(k)).unwrap_or(chain.len());
+            chain.splice(at..at, copies);
+        }
     }
 }
 
@@ -599,6 +695,51 @@ mod font_binding_tests {
                 (0..(seed % 40)).map(|k| char::from_u32(0x20 + (seed.wrapping_mul(31).wrapping_add(k) % 0x5F)).unwrap_or('x')).collect();
             let FontFamily::Name(fam) = cell_family(&name, seed % 2 == 0, seed % 3 == 0) else { continue };
             assert!(crate::fonts::is_bound(&fam), "{name:?} → unbound {fam:?}");
+        }
+    }
+
+    fn axis(tag: &[u8; 4], min: f32, max: f32) -> FontVariationAxis {
+        FontVariationAxis { tag: Tag::new(tag), name: None, range: egui::Rangef::new(min, max), default: min, hidden: false }
+    }
+
+    #[test]
+    fn a_variable_face_is_set_bold_and_italic_for_its_roles() {
+        // Android's Roboto: weight, width and italic axes.
+        let roboto = [axis(b"ital", 0.0, 1.0), axis(b"wdth", 75.0, 100.0), axis(b"wght", 100.0, 900.0)];
+        let (bold, italic) = role_style(CELL_BOLD_ITALIC);
+        let coords = styled_coords(&roboto, bold, italic);
+        assert_eq!(coords, vec![(Tag::new(b"ital"), 1.0), (Tag::new(b"wght"), BOLD_WEIGHT)]);
+        let (bold, italic) = role_style(UI_BOLD);
+        assert_eq!(styled_coords(&roboto, bold, italic), vec![(Tag::new(b"wght"), BOLD_WEIGHT)]);
+        // Regular text keeps the face's own default; a static face is the weight it is.
+        let (bold, italic) = role_style(UI);
+        assert!(styled_coords(&roboto, bold, italic).is_empty());
+        assert!(styled_coords(&[], true, true).is_empty());
+        // A weight axis that stops short of bold goes as far as it can.
+        assert_eq!(styled_coords(&[axis(b"wght", 300.0, 600.0)], true, false), vec![(Tag::new(b"wght"), 600.0)]);
+    }
+
+    #[test]
+    fn a_face_set_to_a_bold_weight_draws_bold() {
+        let mut fonts = FontDefinitions::default();
+        let key = "Ubuntu-Light";
+        let Some(light) = fonts.font_data.get(key).cloned() else { panic!("egui bundles {key}") };
+        assert!(!draws_bold(&fonts, key), "egui's own face is light");
+        let mut set = (*light).clone();
+        set.tweak.coords.push(Tag::new(b"wght"), BOLD_WEIGHT);
+        fonts.font_data.insert("set-bold".into(), Arc::new(set));
+        assert!(draws_bold(&fonts, "set-bold"), "a face set to a bold weight");
+        assert!(!draws_bold(&fonts, "no-such-face"));
+    }
+
+    #[test]
+    fn the_bold_and_italic_roles_are_known_by_name() {
+        assert_eq!(role_style(UI_BOLD), (true, false));
+        assert_eq!(role_style(CELL_BOLD), (true, false));
+        assert_eq!(role_style(CELL_ITALIC), (false, true));
+        assert_eq!(role_style(CELL_BOLD_ITALIC), (true, true));
+        for role in [UI, CELL, SERIF, MONO] {
+            assert_eq!(role_style(role), (false, false), "{role}");
         }
     }
 }
