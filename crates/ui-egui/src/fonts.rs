@@ -574,6 +574,21 @@ pub fn is_synthetic_bold(role: &str) -> bool {
     synthetic_bold().read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(role)
 }
 
+/// Whether the interface's bold text lacks a bold face, Latin or Hangul (Android's one weight of
+/// Noto Sans CJK): documents then draw their bold text twice, a little apart, as the grid does
+/// for 굴림체.
+static UI_BOLD_SYNTHETIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether the interface's bold text has no bold face of its own ([`is_ui_bold_synthetic`]).
+pub fn set_ui_bold_synthetic(on: bool) {
+    UI_BOLD_SYNTHETIC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Does the interface's bold text need its boldness drawn (no bold face to draw it with)?
+pub fn is_ui_bold_synthetic() -> bool {
+    UI_BOLD_SYNTHETIC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Serializes tests that mutate the process-wide bound-family registry.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

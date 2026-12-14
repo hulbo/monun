@@ -516,6 +516,9 @@ fn styled<'a>(spans: &'a [Span], cx: &Cx, font: FontSpec, color: Color32, width:
                 f.background = Color32::from_rgb(r, g, b);
             }
             let ink = match s.style.color {
+                // Black and the greys near it are the ink of a white page: on the dark one, its ink. A dark
+                // colour (navy, dark red) keeps its hue, lightened.
+                Some(ink) if t.dark && s.style.background.is_none() && near_black(ink) => [color.r(), color.g(), color.b()],
                 Some(ink) => ink,
                 // Text given only a background was written dark on it, as on a white page.
                 None if t.dark => [0x1F, 0x1F, 0x1F],
@@ -582,6 +585,32 @@ fn styled<'a>(spans: &'a [Span], cx: &Cx, font: FontSpec, color: Color32, width:
     Styled { job, links, tips }
 }
 
+/// Black or a grey near it (`#333`): dark and with next to no hue.
+fn near_black([r, g, b]: [u8; 3]) -> bool {
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    most - least <= 0x28 && theme::luminance(Color32::from_rgb(r, g, b)) < 0.06
+}
+
+/// For bold text with no bold face to draw it with (`synthetic`,
+/// [`crate::fonts::is_ui_bold_synthetic`]): `job` with only its bold text inked, and no
+/// backgrounds or lines, to draw again a little to the right. `None` when nothing needs it.
+fn thickened(job: &LayoutJob, synthetic: bool) -> Option<LayoutJob> {
+    let bold = FontFamily::Name(theme::UI_BOLD.into());
+    if !synthetic || !job.sections.iter().any(|s| s.format.font_id.family == bold) {
+        return None;
+    }
+    let mut job = job.clone();
+    for s in &mut job.sections {
+        if s.format.font_id.family != bold {
+            s.format.color = Color32::TRANSPARENT;
+        }
+        s.format.background = Color32::TRANSPARENT;
+        s.format.underline = Stroke::NONE;
+        s.format.strikethrough = Stroke::NONE;
+    }
+    Some(job)
+}
+
 /// The size styled spans take `width` wide.
 fn measure(ui: &Ui, spans: &[Span], cx: &Cx, font: FontSpec, width: f32) -> egui::Vec2 {
     let job = styled(spans, cx, font, cx.t.text, width).job;
@@ -592,10 +621,18 @@ fn measure(ui: &Ui, spans: &[Span], cx: &Cx, font: FontSpec, width: f32) -> egui
 #[allow(clippy::too_many_arguments)]
 fn rich_line(ui: &mut Ui, spans: &[Span], cx: &Cx, font: FontSpec, color: Color32, line: usize, out: &mut Out, width: f32) {
     let Styled { job, links, tips } = styled(spans, cx, font, color, width);
+    let thick = thickened(&job, crate::fonts::is_ui_bold_synthetic());
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     // Text as text: a drag selects it (on from one paragraph to the next) and Ctrl+C copies it.
     let resp = ui.add(egui::Label::new(galley.clone()).selectable(true).sense(Sense::click()));
     let rect = resp.rect;
+    if let Some(job) = thick {
+        // A pixel to the right per 15 of text, as Windows thickens a font without a bold face.
+        let ppp = ui.ctx().pixels_per_point();
+        let dx = (font.size * ppp / 15.0).round().max(1.0) / ppp;
+        let bold = ui.fonts_mut(|f| f.layout_job(job));
+        ui.painter().galley(rect.min + egui::vec2(dx, 0.0), bold, color);
+    }
     if !links.is_empty() {
         let plain = galley.text().to_owned();
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &plain));
@@ -613,4 +650,40 @@ fn rich_line(ui: &mut Ui, spans: &[Span], cx: &Cx, font: FontSpec, color: Color3
         resp.clone().on_hover_text(l);
     }
     clicks(&resp, line, cx, out, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bold_text_is_drawn_again_and_only_without_a_bold_face() {
+        let format = |family: &str, color: Color32| TextFormat {
+            font_id: FontId::new(14.0, FontFamily::Name(family.into())),
+            color,
+            background: Color32::YELLOW,
+            underline: Stroke::new(1.0, color),
+            ..Default::default()
+        };
+        let mut job = LayoutJob::default();
+        job.append("plain ", 0.0, format(theme::UI, Color32::RED));
+        job.append("bold", 0.0, format(theme::UI_BOLD, Color32::BLUE));
+        assert!(thickened(&job, false).is_none(), "a bold face draws it");
+        let Some(thick) = thickened(&job, true) else { panic!("bold text is drawn again") };
+        assert_eq!(thick.text, job.text, "laid out as the text is");
+        let [plain, bold] = &thick.sections[..] else { panic!("{:?}", thick.sections) };
+        assert_eq!((plain.format.color, bold.format.color), (Color32::TRANSPARENT, Color32::BLUE));
+        assert!(thick.sections.iter().all(|s| s.format.background == Color32::TRANSPARENT && s.format.underline == Stroke::NONE));
+        let mut plain_only = LayoutJob::default();
+        plain_only.append("plain", 0.0, format(theme::UI, Color32::RED));
+        assert!(thickened(&plain_only, true).is_none(), "nothing bold, nothing drawn again");
+    }
+
+    #[test]
+    fn black_and_near_greys_take_the_dark_pages_ink_and_dark_colours_keep_their_hue() {
+        assert!(near_black([0, 0, 0]) && near_black([0x33, 0x33, 0x33]) && near_black([0x30, 0x2A, 0x28]));
+        assert!(!near_black([0, 0, 128]), "navy");
+        assert!(!near_black([139, 0, 0]), "dark red");
+        assert!(!near_black([0x66, 0x66, 0x66]), "a grey light enough to lighten");
+    }
 }

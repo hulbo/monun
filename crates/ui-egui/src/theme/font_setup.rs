@@ -452,6 +452,11 @@ pub(super) fn font_definitions_impl(language: crate::i18n::Language, used: &[Str
     bound.retain(|f| fonts.families.get(&FontFamily::Name(f.as_str().into())).is_some_and(|c| !c.is_empty()));
     crate::fonts::set_bound(bound);
     crate::fonts::set_synthetic_bold(synthetic_bold);
+    // Bold interface text with no bold face of its own, for Latin or for Hangul, is thickened
+    // where documents draw it.
+    let ui_bold = fonts.families.get(&FontFamily::Name(UI_BOLD.into()));
+    let has = |key: &str| ui_bold.is_some_and(|chain| chain.iter().any(|k| k == key));
+    crate::fonts::set_ui_bold_synthetic(system && !(has(&format!("sys-{UI_BOLD}")) && has("sys-cjk-hangul-bold")));
     fonts
 }
 
