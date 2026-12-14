@@ -551,6 +551,28 @@ fn a_document_prints_as_text_pages() {
 }
 
 #[test]
+fn colours_html_gives_print_and_export_as_given() {
+    let mut s = session();
+    let text = "| Who | Note |\n|---|---|\n| Kim | <span style=\"color:red\"><b>[Urgent]</b> due today</span> |\n\n\
+                <span style=\"background-color: yellow\">marked</span> and <font color=\"navy\">navy</font>\n";
+    s.execute("doc.insert", json!({"name": "Notes", "text": text})).unwrap();
+    let html = html_of(&mut s, json!({}));
+    for needle in [
+        "<strong><span style=\"color:#ff0000\">[Urgent]</span></strong>",
+        "<span style=\"color:#ff0000\"> due today</span>",
+        "<span style=\"background-color:#ffff00\">marked</span>",
+        "<span style=\"color:#000080\">navy</span>",
+    ] {
+        assert!(html.contains(needle), "{needle} in {html}");
+    }
+    // On paper: red text, a yellow band behind the marked word.
+    let (pdf, _) = pdf_of(&mut s, json!({}));
+    for needle in ["1 0 0 rg", "1 1 0 rg", "([Urgent])", "(marked)"] {
+        assert!(contains(&pdf, needle), "{needle} is printed");
+    }
+}
+
+#[test]
 fn a_sql_file_prints_its_text_line_for_line() {
     let mut s = Session::new();
     s.execute("file.new", json!({"document": true, "kind": "sql"})).unwrap();

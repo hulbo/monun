@@ -177,8 +177,99 @@ fn inline_tags_style_their_text() {
     assert!(find("강조").style.mark);
     assert!(find("Ctrl").style.code && find("C").style.code);
     assert_eq!(find("링크").link.as_deref(), Some("https://x.kr"));
-    assert!(text.iter().any(|s| s.text.contains("빨강") && s.style == Style::default()));
+    assert_eq!(find("빨강").style, Style { color: Some([255, 0, 0]), ..Style::default() });
     assert!(find(" 끝").link.is_none());
+}
+
+#[test]
+fn a_style_colours_its_text_in_a_table_cell_too() {
+    let blocks = parse("| 담당 | 비고 |\n|---|---|\n| 홍길동 | <span style=\"color:red\"><b>[급함]</b> 오늘 반영 · 확인 전</span> 끝 |\n");
+    let Some(Block::Table { rows, .. }) = blocks.first() else { panic!("{blocks:?}") };
+    let cell = &rows[0][1];
+    let red = Some([255, 0, 0]);
+    let find = |t: &str| cell.iter().find(|s| s.text == t).unwrap_or_else(|| panic!("{t}: {cell:?}"));
+    assert_eq!(find("[급함]").style, Style { bold: true, color: red, ..Style::default() });
+    assert_eq!(find(" 오늘 반영 · 확인 전").style.color, red);
+    assert_eq!(find(" 끝").style, Style::default(), "the colour ends with its tag");
+}
+
+#[test]
+fn styles_and_colours_as_browsers_show_them() {
+    let style = |html: &str| {
+        let blocks = parse(&format!("{html}가</span>"));
+        let Some(Block::Paragraph { text, .. }) = blocks.first() else { panic!("{html}: {blocks:?}") };
+        text.iter().find(|s| s.text == "가").map(|s| s.style).unwrap_or_else(|| panic!("{html}: {text:?}"))
+    };
+    let colour = |html: &str| style(html).color;
+    assert_eq!(colour("<span style=\"color: #c00\">"), Some([0xCC, 0, 0]));
+    assert_eq!(colour("<span style='color:#1E90FFcc'>"), Some([0x1E, 0x90, 0xFF]));
+    assert_eq!(colour("<span style=\"COLOR: RGB(0, 128, 0)\">"), Some([0, 128, 0]));
+    assert_eq!(colour("<span style=\"color: rgb(100% 50% 0% / 40%)\">"), Some([255, 128, 0]));
+    assert_eq!(colour("<span style=\"color: hsl(240, 100%, 50%)\">"), Some([0, 0, 255]));
+    assert_eq!(colour("<span style=\"color: navy !important\">"), Some([0, 0, 128]));
+    assert_eq!(colour("<span style=\"font-size: 12px; color: transparent\">"), None);
+    assert_eq!(colour("<span style=\"color: 붉게\">"), None);
+    assert_eq!(style("<span style=\"background-color: yellow\">").background, Some([255, 255, 0]));
+    assert_eq!(style("<span style=\"background: #eee url(a.png)\">").background, Some([0xEE, 0xEE, 0xEE]));
+    let s = style("<span style=\"font-weight: 700; font-style: italic; text-decoration: underline line-through\">");
+    assert!(s.bold && s.italic && s.underline && s.strike, "{s:?}");
+    assert!(!style("<span style=\"font-weight: 400\">").bold);
+    // A `<font color>`, and a style on a tag styling its text already.
+    let blocks = parse("<font color=\"blue\">파랑</font> <b style=\"color:green\">초록</b> <mark style=\"background:#cfc\">칠함</mark>");
+    let Some(Block::Paragraph { text, .. }) = blocks.first() else { panic!("{blocks:?}") };
+    let find = |t: &str| text.iter().find(|s| s.text == t).unwrap_or_else(|| panic!("{t}: {text:?}"));
+    assert_eq!(find("파랑").style.color, Some([0, 0, 255]));
+    assert_eq!(find("초록").style, Style { bold: true, color: Some([0, 128, 0]), ..Style::default() });
+    assert_eq!(find("칠함").style, Style { mark: true, background: Some([0xCC, 0xFF, 0xCC]), ..Style::default() });
+}
+
+#[test]
+fn a_colour_inside_another_gives_it_back_as_it_ends() {
+    let blocks = parse("<span style=\"color:red\">빨강 <span style=\"color:blue\">파랑</span> <span>그대로</span> 다시</span> 끝");
+    let Some(Block::Paragraph { text, .. }) = blocks.first() else { panic!("{blocks:?}") };
+    let colour = |t: &str| text.iter().find(|s| s.text == t).unwrap_or_else(|| panic!("{t}: {text:?}")).style.color;
+    assert_eq!(colour("빨강 "), Some([255, 0, 0]));
+    assert_eq!(colour("파랑"), Some([0, 0, 255]));
+    // A plain span inside ends as itself, the outer colour going on.
+    assert_eq!(colour(" 그대로 다시"), Some([255, 0, 0]));
+    assert_eq!(colour(" 끝"), None);
+}
+
+#[test]
+fn an_html_tables_rows_and_cells_colour_their_own_text() {
+    let blocks = parse(
+        "<div style=\"color:green\">\n<table>\n<tr style=\"color:blue\"><td style=\"color:red\"><b>적</b></td><td>청</td>\n<tr><td>녹</td></tr>\n</table>\n</div>\n",
+    );
+    let Some(Block::Table { head, rows, .. }) = blocks.iter().find(|b| matches!(b, Block::Table { .. })) else { panic!("{blocks:?}") };
+    let all: Vec<&Span> = head.iter().chain(rows.iter().flatten()).flatten().collect();
+    let style = |t: &str| all.iter().find(|s| s.text == t).unwrap_or_else(|| panic!("{t}: {blocks:?}")).style;
+    assert_eq!(style("적"), Style { bold: true, color: Some([255, 0, 0]), ..Style::default() });
+    assert_eq!(style("청").color, Some([0, 0, 255]), "the row's colour, past its first cell");
+    assert_eq!(style("녹").color, Some([0, 128, 0]), "the row left open ends as the next begins");
+}
+
+#[test]
+fn a_colour_left_open_ends_with_its_paragraph() {
+    let blocks = parse("<span style=\"color:red\">빨강\n\n보통\n");
+    let Some(Block::Paragraph { text, .. }) = blocks.last() else { panic!("{blocks:?}") };
+    assert_eq!(text[0].style.color, None, "{blocks:?}");
+}
+
+#[test]
+fn an_html_blocks_tags_colour_what_they_hold() {
+    let blocks = parse(
+        "<div style=\"color: #008000\">\n<p>초록 문단</p>\n<h3 style=\"color:purple\">보라 제목</h3>\n</div>\n\n<details><summary style=\"color:red\">요약</summary>안</details>\n",
+    );
+    let text_of = |b: &Block| match b {
+        Block::Paragraph { text, .. } | Block::Heading { text, .. } => text.clone(),
+        _ => Vec::new(),
+    };
+    let all: Vec<Span> = blocks.iter().flat_map(text_of).collect();
+    let find = |t: &str| all.iter().find(|s| s.text == t).unwrap_or_else(|| panic!("{t}: {blocks:?}"));
+    assert_eq!(find("초록 문단").style.color, Some([0, 128, 0]));
+    assert_eq!(find("보라 제목").style.color, Some([128, 0, 128]));
+    assert_eq!(find("요약").style, Style { bold: true, color: Some([255, 0, 0]), ..Style::default() });
+    assert_eq!(find("안").style, Style::default());
 }
 
 #[test]
@@ -363,4 +454,27 @@ fn source_files_are_known_by_extension_or_name() {
         assert_eq!(of(name), None, "{name}");
     }
     assert!(crate::code::source_extensions().any(|x| x == "jsp"));
+}
+
+#[test]
+fn a_colour_moves_only_as_far_as_it_must_to_show() {
+    let (white, dark) = ([255, 255, 255], [0x1E, 0x1E, 0x1E]);
+    assert_eq!(readable([255, 0, 0], white, 2.0), [255, 0, 0], "red shows on white as it is");
+    assert_eq!(readable([255, 0, 0], dark, 3.0), [255, 0, 0], "and on the dark page");
+    let navy = readable([0, 0, 128], dark, 3.0);
+    assert!(navy[2] > 128 && navy[0] > 0 && navy[0] < 200, "navy lightens on the dark page: {navy:?}");
+    let yellow = readable([255, 255, 0], white, 2.0);
+    assert!(yellow[0] < 255 && yellow[2] == 0, "yellow darkens on white: {yellow:?}");
+    assert_eq!(readable([0, 0, 0], [0, 0, 0], 21.0), [255, 255, 255], "at most to white");
+}
+
+#[test]
+fn tags_closed_out_of_order_take_their_own_colours_with_them() {
+    let blocks = parse("<span style=\"color:red\">a<b style=\"color:blue\">b</span>c</b>d");
+    let Some(Block::Paragraph { text, .. }) = blocks.first() else { panic!("{blocks:?}") };
+    let style = |t: &str| text.iter().find(|s| s.text == t).unwrap_or_else(|| panic!("{t}: {text:?}")).style;
+    assert_eq!(style("a").color, Some([255, 0, 0]));
+    // The span went, the b's colour stays.
+    assert_eq!(style("bc"), Style { bold: true, color: Some([0, 0, 255]), ..Style::default() });
+    assert_eq!(style("d"), Style::default());
 }

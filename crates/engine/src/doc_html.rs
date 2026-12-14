@@ -279,6 +279,15 @@ fn spans(out: &mut String, spans: &[Span], cx: &Context) {
         for t in &tags {
             let _ = write!(out, "<{t}>");
         }
+        // Colours HTML gave the text, as it gave them.
+        let painted = s.style.color.is_some() || s.style.background.is_some();
+        if painted {
+            let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
+            let mut css = Vec::new();
+            css.extend(s.style.color.map(|c| format!("color:{}", hex(c))));
+            css.extend(s.style.background.map(|c| format!("background-color:{}", hex(c))));
+            let _ = write!(out, "<span style=\"{}\">", css.join(";"));
+        }
         if s.style.field {
             match crate::docs::field_value(cx.wb, &s.text) {
                 Ok(v) => {
@@ -294,6 +303,9 @@ fn spans(out: &mut String, spans: &[Span], cx: &Context) {
             let _ = write!(out, "<code>{}</code>", esc(&s.text));
         } else {
             out.push_str(&esc(&s.text).replace('\n', "<br>"));
+        }
+        if painted {
+            out.push_str("</span>");
         }
         for t in tags.iter().rev() {
             let _ = write!(out, "</{t}>");

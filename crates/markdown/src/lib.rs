@@ -7,7 +7,9 @@
 //! line break inside a paragraph stays a line break, as in Obsidian and most note apps, rather
 //! than becoming a space. HTML in the text shows as GitHub and Obsidian show it, not as its
 //! source: `<br>` breaks the line (in a table cell too), `<b>`, `<i>`, `<u>`, `<s>`, `<mark>`,
-//! `<code>` and `<kbd>` style their text, `<a href>` and `<img>` are a link and a picture,
+//! `<code>` and `<kbd>` style their text, so does any tag's `style` (`<span style="color: red">`:
+//! its colour, background, weight, slant and lines) and a `<font color>`, `<a href>` and `<img>`
+//! are a link and a picture,
 //! comments are hidden, and an HTML block (`<details>`, `<div>`, `<table>`, `<ul>`, `<h2>`, `<p>`)
 //! becomes the paragraphs, headings, lists and table it holds ([`html`]).
 
@@ -21,7 +23,7 @@ pub mod code;
 pub mod diagram;
 mod html;
 
-pub use html::img_sources;
+pub use html::{img_sources, readable};
 
 /// A block of a document, with the zero-based source line it starts on.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +117,11 @@ pub struct Style {
     /// The run is a `{{…}}` field: its text is the expression (`구매목록!D1`, `=SUM(B:B)`) whose
     /// value shows in its place.
     pub field: bool,
+    /// Its colour, red, green and blue, as HTML gives it (`<span style="color: red">`,
+    /// `<font color>`); `None` for the document's own.
+    pub color: Option<[u8; 3]>,
+    /// The colour behind it (`style="background-color: …"`), over a `<mark>`'s.
+    pub background: Option<[u8; 3]>,
 }
 
 /// A table column's alignment.
@@ -223,7 +230,7 @@ struct Builder<'a> {
     code: Option<(String, String, usize)>,
     table: Option<TableBuild>,
     /// The HTML tags open that style the text, innermost last.
-    open_tags: Vec<(String, html::Effect)>,
+    open_tags: Vec<(String, Vec<html::Effect>)>,
     /// The `<ul>` and `<ol>` open inside a paragraph or cell: the next item's number in a
     /// numbered one.
     leaf_lists: Vec<Option<u64>>,
@@ -478,6 +485,8 @@ impl<'a> Builder<'a> {
             code: code || self.code_tags > 0,
             image: self.image > 0,
             field: false,
+            color: self.tag_color(|e| if let html::Effect::Color(c) = e { Some(*c) } else { None }),
+            background: self.tag_color(|e| if let html::Effect::Background(c) = e { Some(*c) } else { None }),
         }
     }
 

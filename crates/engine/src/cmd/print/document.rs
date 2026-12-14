@@ -35,6 +35,8 @@ const RULE: Rgb = [0xC0, 0xC0, 0xC0];
 const SHADE: Rgb = [0xF2, 0xF2, 0xF2];
 /// Highlighted text (`<mark>`).
 const MARK: Rgb = [0xFF, 0xF1, 0x8C];
+/// The paper.
+const WHITE: Rgb = [0xFF, 0xFF, 0xFF];
 /// A table's header row.
 const HEAD: Rgb = [0xE3, 0xE8, 0xEF];
 
@@ -220,6 +222,12 @@ impl Flow<'_> {
                 };
                 let font = if s.style.code { Font::Courier } else { Font::styled(monun_pdf::Family::Sans, bold || s.style.bold, s.style.italic) };
                 let web = s.link.as_deref().filter(|l| ["http://", "https://", "mailto:"].iter().any(|p| l.to_ascii_lowercase().starts_with(p)));
+                // Colours HTML gives (`<span style="color: red">`), kept apart from the paper or the
+                // background behind them.
+                let ink = match (s.style.color, s.style.background) {
+                    (None, None) => color,
+                    (ink, behind) => monun_markdown::readable(ink.unwrap_or(color), behind.unwrap_or(WHITE), 2.0),
+                };
                 Piece {
                     text,
                     font,
@@ -229,10 +237,12 @@ impl Flow<'_> {
                     } else if s.style.image {
                         DIM
                     } else {
-                        color
+                        ink
                     },
                     link: web.map(str::to_owned),
-                    shade: if s.style.mark {
+                    shade: if let Some(behind) = s.style.background.filter(|_| !s.style.field) {
+                        Some(behind)
+                    } else if s.style.mark {
                         Some(MARK)
                     } else if s.style.code || s.style.field {
                         Some(SHADE)

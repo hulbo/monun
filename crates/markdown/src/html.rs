@@ -2,7 +2,8 @@
 //! `<!-- … -->` note, a `<details>` or `<table>` block. Markdown allows raw HTML, and GitHub,
 //! Obsidian and Notion show it rather than its source. [`tokens`] reads it into tags and text
 //! (comments and declarations dropped, anything that isn't a well-formed tag left as text), and
-//! the builder turns the tags into styles, breaks and blocks: inside a paragraph or table cell
+//! the builder turns the tags into styles (a tag's own, and those its `style` gives, [`css_color`]
+//! reading its colours), breaks and blocks: inside a paragraph or table cell
 //! ([`Builder::inline_html`]) block tags only break the line, while an HTML block
 //! ([`Builder::html_block`]) becomes the paragraphs, headings, lists, quotes and table it holds.
 
@@ -18,6 +19,10 @@ pub(crate) enum Effect {
     Mark,
     Code,
     Link,
+    /// Its colour (`style="color: red"`, `<font color="red">`).
+    Color([u8; 3]),
+    /// The colour behind it (`style="background-color: yellow"`).
+    Background([u8; 3]),
 }
 
 fn effect(tag: &str) -> Option<Effect> {
@@ -87,6 +92,303 @@ fn is_block(tag: &str) -> bool {
     )
 }
 
+/// Tags with no content and no end tag.
+fn is_void(tag: &str) -> bool {
+    matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
+}
+
+/// What a tag's `style` (and a `<font>`'s `color`) does to its text, as a browser shows it: its
+/// colour and background, bold, italic, and a line under or through it.
+fn style_effects(name: &str, attrs: &[(String, String)]) -> Vec<Effect> {
+    let mut out = Vec::new();
+    if name == "font"
+        && let Some(c) = attr(attrs, "color").and_then(css_color)
+    {
+        out.push(Effect::Color(c));
+    }
+    let Some(style) = attr(attrs, "style") else { return out };
+    for declaration in style.split(';') {
+        let Some((property, value)) = declaration.split_once(':') else { continue };
+        let property = property.trim().to_ascii_lowercase();
+        let value = value.trim().to_ascii_lowercase();
+        let value = value.trim_end_matches("!important").trim();
+        match property.as_str() {
+            "color" => out.extend(css_color(value).map(Effect::Color)),
+            "background-color" => out.extend(css_color(value).map(Effect::Background)),
+            // The colour among the rest (`#ff0 url(a.png)`).
+            "background" => out.extend(css_color(value).or_else(|| value.split_whitespace().find_map(css_color)).map(Effect::Background)),
+            "font-weight" if value == "bold" || value == "bolder" || value.parse::<u32>().is_ok_and(|w| w >= 600) => out.push(Effect::Bold),
+            "font-style" if value.starts_with("italic") || value.starts_with("oblique") => out.push(Effect::Italic),
+            "text-decoration" | "text-decoration-line" => {
+                if value.contains("underline") {
+                    out.push(Effect::Underline);
+                }
+                if value.contains("line-through") {
+                    out.push(Effect::Strike);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `color` as close as it can stay to itself while it shows on `behind`: moved toward white on a
+/// dark background, black on a light one, in small steps until the two are `least` apart (a WCAG
+/// contrast ratio, 1 to 21). A document's colours are chosen for a white page; on the dark theme's
+/// (or a background of its own) navy or black text would vanish.
+pub fn readable(color: [u8; 3], behind: [u8; 3], least: f32) -> [u8; 3] {
+    let toward: f32 = if luminance(behind) < 0.18 { 255.0 } else { 0.0 };
+    let mut out = color;
+    for step in 1..=20u8 {
+        if contrast(out, behind) >= least {
+            break;
+        }
+        let k = f32::from(step) / 20.0;
+        out = color.map(|c| (f32::from(c) + (toward - f32::from(c)) * k).round().clamp(0.0, 255.0) as u8);
+    }
+    out
+}
+
+/// WCAG 2 relative luminance.
+fn luminance(c: [u8; 3]) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let [r, g, b] = c;
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// WCAG 2 contrast ratio (1 to 21).
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// A CSS colour as red, green and blue: a name (`red`, `navy`), `#c00` or `#cc0000` (with or without
+/// alpha), `rgb(204, 0, 0)` or `rgb(80% 0% 0% / 50%)`, `hsl(0, 100%, 40%)`. `None` for none
+/// (`transparent`, `inherit`) or what isn't a colour; the alpha is dropped.
+pub(crate) fn css_color(value: &str) -> Option<[u8; 3]> {
+    let v = value.trim().to_ascii_lowercase();
+    if let Some(hex) = v.strip_prefix('#') {
+        return hex_color(hex);
+    }
+    let args = |name: &str| v.strip_prefix(name).map(str::trim_start).and_then(|a| a.strip_prefix('(')).and_then(|a| a.strip_suffix(')'));
+    if let Some(a) = args("rgba").or_else(|| args("rgb")) {
+        return rgb_color(a);
+    }
+    if let Some(a) = args("hsla").or_else(|| args("hsl")) {
+        return hsl_color(a);
+    }
+    NAMED_COLORS.iter().find(|(n, _)| *n == v).map(|(_, c)| *c)
+}
+
+fn hex_color(hex: &str) -> Option<[u8; 3]> {
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digit = |i: usize| hex.get(i..i + 1).and_then(|d| u8::from_str_radix(d, 16).ok()).map(|d| d * 17);
+    let pair = |i: usize| hex.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok());
+    match hex.len() {
+        3 | 4 => Some([digit(0)?, digit(1)?, digit(2)?]),
+        6 | 8 => Some([pair(0)?, pair(2)?, pair(4)?]),
+        _ => None,
+    }
+}
+
+/// The numbers inside `rgb(…)` or `hsl(…)`, by commas or spaces, the alpha after a `/` left out.
+fn color_args(args: &str) -> Vec<&str> {
+    let main = args.split('/').next().unwrap_or("");
+    main.split(|c: char| c == ',' || c.is_whitespace()).filter(|a| !a.is_empty()).collect()
+}
+
+fn rgb_color(args: &str) -> Option<[u8; 3]> {
+    let channel = |a: &str| -> Option<u8> {
+        let v = match a.strip_suffix('%') {
+            Some(pc) => pc.parse::<f32>().ok()? * 2.55,
+            None => a.parse::<f32>().ok()?,
+        };
+        v.is_finite().then(|| v.clamp(0.0, 255.0).round() as u8)
+    };
+    match color_args(args).as_slice() {
+        [r, g, b, ..] => Some([channel(r)?, channel(g)?, channel(b)?]),
+        _ => None,
+    }
+}
+
+fn hsl_color(args: &str) -> Option<[u8; 3]> {
+    let (h, s, l) = match color_args(args).as_slice() {
+        [h, s, l, ..] => (*h, *s, *l),
+        _ => return None,
+    };
+    let h: f32 = h.trim_end_matches("deg").parse().ok()?;
+    let s = s.trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+    let l = l.trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+    if !h.is_finite() {
+        return None;
+    }
+    let a = s * l.min(1.0 - l);
+    let f = |n: f32| {
+        let k = (n + h / 30.0).rem_euclid(12.0);
+        let v = l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        (v * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    Some([f(0.0), f(8.0), f(4.0)])
+}
+
+/// CSS's named colours.
+const NAMED_COLORS: &[(&str, [u8; 3])] = &[
+    ("aliceblue", [240, 248, 255]),
+    ("antiquewhite", [250, 235, 215]),
+    ("aqua", [0, 255, 255]),
+    ("aquamarine", [127, 255, 212]),
+    ("azure", [240, 255, 255]),
+    ("beige", [245, 245, 220]),
+    ("bisque", [255, 228, 196]),
+    ("black", [0, 0, 0]),
+    ("blanchedalmond", [255, 235, 205]),
+    ("blue", [0, 0, 255]),
+    ("blueviolet", [138, 43, 226]),
+    ("brown", [165, 42, 42]),
+    ("burlywood", [222, 184, 135]),
+    ("cadetblue", [95, 158, 160]),
+    ("chartreuse", [127, 255, 0]),
+    ("chocolate", [210, 105, 30]),
+    ("coral", [255, 127, 80]),
+    ("cornflowerblue", [100, 149, 237]),
+    ("cornsilk", [255, 248, 220]),
+    ("crimson", [220, 20, 60]),
+    ("cyan", [0, 255, 255]),
+    ("darkblue", [0, 0, 139]),
+    ("darkcyan", [0, 139, 139]),
+    ("darkgoldenrod", [184, 134, 11]),
+    ("darkgray", [169, 169, 169]),
+    ("darkgreen", [0, 100, 0]),
+    ("darkgrey", [169, 169, 169]),
+    ("darkkhaki", [189, 183, 107]),
+    ("darkmagenta", [139, 0, 139]),
+    ("darkolivegreen", [85, 107, 47]),
+    ("darkorange", [255, 140, 0]),
+    ("darkorchid", [153, 50, 204]),
+    ("darkred", [139, 0, 0]),
+    ("darksalmon", [233, 150, 122]),
+    ("darkseagreen", [143, 188, 143]),
+    ("darkslateblue", [72, 61, 139]),
+    ("darkslategray", [47, 79, 79]),
+    ("darkslategrey", [47, 79, 79]),
+    ("darkturquoise", [0, 206, 209]),
+    ("darkviolet", [148, 0, 211]),
+    ("deeppink", [255, 20, 147]),
+    ("deepskyblue", [0, 191, 255]),
+    ("dimgray", [105, 105, 105]),
+    ("dimgrey", [105, 105, 105]),
+    ("dodgerblue", [30, 144, 255]),
+    ("firebrick", [178, 34, 34]),
+    ("floralwhite", [255, 250, 240]),
+    ("forestgreen", [34, 139, 34]),
+    ("fuchsia", [255, 0, 255]),
+    ("gainsboro", [220, 220, 220]),
+    ("ghostwhite", [248, 248, 255]),
+    ("gold", [255, 215, 0]),
+    ("goldenrod", [218, 165, 32]),
+    ("gray", [128, 128, 128]),
+    ("green", [0, 128, 0]),
+    ("greenyellow", [173, 255, 47]),
+    ("grey", [128, 128, 128]),
+    ("honeydew", [240, 255, 240]),
+    ("hotpink", [255, 105, 180]),
+    ("indianred", [205, 92, 92]),
+    ("indigo", [75, 0, 130]),
+    ("ivory", [255, 255, 240]),
+    ("khaki", [240, 230, 140]),
+    ("lavender", [230, 230, 250]),
+    ("lavenderblush", [255, 240, 245]),
+    ("lawngreen", [124, 252, 0]),
+    ("lemonchiffon", [255, 250, 205]),
+    ("lightblue", [173, 216, 230]),
+    ("lightcoral", [240, 128, 128]),
+    ("lightcyan", [224, 255, 255]),
+    ("lightgoldenrodyellow", [250, 250, 210]),
+    ("lightgray", [211, 211, 211]),
+    ("lightgreen", [144, 238, 144]),
+    ("lightgrey", [211, 211, 211]),
+    ("lightpink", [255, 182, 193]),
+    ("lightsalmon", [255, 160, 122]),
+    ("lightseagreen", [32, 178, 170]),
+    ("lightskyblue", [135, 206, 250]),
+    ("lightslategray", [119, 136, 153]),
+    ("lightslategrey", [119, 136, 153]),
+    ("lightsteelblue", [176, 196, 222]),
+    ("lightyellow", [255, 255, 224]),
+    ("lime", [0, 255, 0]),
+    ("limegreen", [50, 205, 50]),
+    ("linen", [250, 240, 230]),
+    ("magenta", [255, 0, 255]),
+    ("maroon", [128, 0, 0]),
+    ("mediumaquamarine", [102, 205, 170]),
+    ("mediumblue", [0, 0, 205]),
+    ("mediumorchid", [186, 85, 211]),
+    ("mediumpurple", [147, 112, 219]),
+    ("mediumseagreen", [60, 179, 113]),
+    ("mediumslateblue", [123, 104, 238]),
+    ("mediumspringgreen", [0, 250, 154]),
+    ("mediumturquoise", [72, 209, 204]),
+    ("mediumvioletred", [199, 21, 133]),
+    ("midnightblue", [25, 25, 112]),
+    ("mintcream", [245, 255, 250]),
+    ("mistyrose", [255, 228, 225]),
+    ("moccasin", [255, 228, 181]),
+    ("navajowhite", [255, 222, 173]),
+    ("navy", [0, 0, 128]),
+    ("oldlace", [253, 245, 230]),
+    ("olive", [128, 128, 0]),
+    ("olivedrab", [107, 142, 35]),
+    ("orange", [255, 165, 0]),
+    ("orangered", [255, 69, 0]),
+    ("orchid", [218, 112, 214]),
+    ("palegoldenrod", [238, 232, 170]),
+    ("palegreen", [152, 251, 152]),
+    ("paleturquoise", [175, 238, 238]),
+    ("palevioletred", [219, 112, 147]),
+    ("papayawhip", [255, 239, 213]),
+    ("peachpuff", [255, 218, 185]),
+    ("peru", [205, 133, 63]),
+    ("pink", [255, 192, 203]),
+    ("plum", [221, 160, 221]),
+    ("powderblue", [176, 224, 230]),
+    ("purple", [128, 0, 128]),
+    ("rebeccapurple", [102, 51, 153]),
+    ("red", [255, 0, 0]),
+    ("rosybrown", [188, 143, 143]),
+    ("royalblue", [65, 105, 225]),
+    ("saddlebrown", [139, 69, 19]),
+    ("salmon", [250, 128, 114]),
+    ("sandybrown", [244, 164, 96]),
+    ("seagreen", [46, 139, 87]),
+    ("seashell", [255, 245, 238]),
+    ("sienna", [160, 82, 45]),
+    ("silver", [192, 192, 192]),
+    ("skyblue", [135, 206, 235]),
+    ("slateblue", [106, 90, 205]),
+    ("slategray", [112, 128, 144]),
+    ("slategrey", [112, 128, 144]),
+    ("snow", [255, 250, 250]),
+    ("springgreen", [0, 255, 127]),
+    ("steelblue", [70, 130, 180]),
+    ("tan", [210, 180, 140]),
+    ("teal", [0, 128, 128]),
+    ("thistle", [216, 191, 216]),
+    ("tomato", [255, 99, 71]),
+    ("turquoise", [64, 224, 208]),
+    ("violet", [238, 130, 238]),
+    ("wheat", [245, 222, 179]),
+    ("white", [255, 255, 255]),
+    ("whitesmoke", [245, 245, 245]),
+    ("yellow", [255, 255, 0]),
+    ("yellowgreen", [154, 205, 50]),
+];
+
 /// Tags whose content isn't shown.
 fn is_hidden(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "template" | "head" | "title")
@@ -132,6 +434,8 @@ pub(crate) struct HtmlTable {
     row_td: bool,
     /// Tables inside this one, whose rows and cells are lines of its cell.
     nested: u32,
+    /// How many styling tags were open as the open cell began: those opened in it end with it.
+    tags_at: usize,
 }
 
 /// The pictures `<img src="…">` of a document's HTML, each once, in order.
@@ -155,8 +459,14 @@ pub fn img_sources(text: &str) -> Vec<String> {
 impl Builder<'_> {
     /// Closes the HTML tags still open that style the text.
     pub(crate) fn close_tags(&mut self) {
-        while let Some((_, effect)) = self.open_tags.pop() {
-            self.undo(effect);
+        self.close_tags_to(0);
+    }
+
+    /// Closes the styling tags opened after the first `depth`.
+    fn close_tags_to(&mut self, depth: usize) {
+        while self.open_tags.len() > depth {
+            let Some((_, effects)) = self.open_tags.pop() else { break };
+            effects.into_iter().rev().for_each(|e| self.undo(e));
         }
     }
 
@@ -168,24 +478,47 @@ impl Builder<'_> {
             Effect::Underline => Some(&mut self.underline),
             Effect::Mark => Some(&mut self.mark),
             Effect::Code => Some(&mut self.code_tags),
-            Effect::Link => None,
+            Effect::Link | Effect::Color(_) | Effect::Background(_) => None,
+        }
+    }
+
+    /// Starts `effect` on the text after it. A link's target is noted by its tag, and a colour is
+    /// read off the tags open ([`Self::tag_color`]).
+    fn apply(&mut self, effect: Effect) {
+        if let Some(n) = self.count(effect) {
+            *n += 1;
         }
     }
 
     fn undo(&mut self, effect: Effect) {
-        match self.count(effect) {
-            Some(n) => *n = n.saturating_sub(1),
-            None => {
-                self.links.pop();
-            }
+        if effect == Effect::Link {
+            self.links.pop();
+        } else if let Some(n) = self.count(effect) {
+            *n = n.saturating_sub(1);
         }
+    }
+
+    /// The colour `pick` finds on the innermost tag open that gives one (its last, as CSS's last
+    /// declaration wins): the text's colour or its background.
+    pub(crate) fn tag_color(&self, pick: impl Fn(&Effect) -> Option<[u8; 3]>) -> Option<[u8; 3]> {
+        self.open_tags.iter().rev().find_map(|(_, effects)| effects.iter().rev().find_map(&pick))
+    }
+
+    /// Starts what tag `name` does to the text inside it, to end at its end tag. A tag doing
+    /// nothing is noted only while another of its name is open, so that one doesn't end at its end.
+    fn open_style(&mut self, name: &str, effects: Vec<Effect>) {
+        if effects.is_empty() && !self.open_tags.iter().any(|(n, _)| n == name) {
+            return;
+        }
+        effects.iter().for_each(|&e| self.apply(e));
+        self.open_tags.push((name.to_owned(), effects));
     }
 
     /// Closes the innermost open tag `name` that styles the text.
     fn close_style(&mut self, name: &str) {
         if let Some(at) = self.open_tags.iter().rposition(|(n, _)| n == name) {
-            let (_, effect) = self.open_tags.remove(at);
-            self.undo(effect);
+            let (_, effects) = self.open_tags.remove(at);
+            effects.into_iter().rev().for_each(|e| self.undo(e));
         }
     }
 
@@ -208,17 +541,36 @@ impl Builder<'_> {
     }
 
     fn open_tag(&mut self, name: &str, attrs: &[(String, String)], line: usize) {
+        let mut styled = style_effects(name, attrs);
         if let Some(effect) = effect(name) {
+            let mut effects = Vec::with_capacity(1 + styled.len());
             if effect == Effect::Link {
-                let Some(href) = attr(attrs, "href").map(str::trim).filter(|h| !h.is_empty()) else { return };
-                self.links.push(href.to_owned());
+                // An anchor going nowhere (`<a name>`) is no link.
+                if let Some(href) = attr(attrs, "href").map(str::trim).filter(|h| !h.is_empty()) {
+                    self.links.push(href.to_owned());
+                    effects.push(effect);
+                }
+            } else {
+                effects.push(effect);
             }
-            if let Some(n) = self.count(effect) {
-                *n += 1;
-            }
-            self.open_tags.push((name.to_owned(), effect));
+            effects.extend(styled);
+            self.open_style(name, effects);
             return;
         }
+        // A `<details>`' `<summary>` is bold.
+        if name == "summary" && self.lays_out(name) {
+            styled.insert(0, Effect::Bold);
+        }
+        self.open_tag_itself(name, attrs, line);
+        // Any other tag with a `style` styles the text inside it (`<span style="color: red">`, a
+        // cell's `<td style=…>`), after it opened its block.
+        if !is_void(name) {
+            self.open_style(name, styled);
+        }
+    }
+
+    /// What tag `name`, styling no text of its own, does: a break, a picture, a block.
+    fn open_tag_itself(&mut self, name: &str, attrs: &[(String, String)], line: usize) {
         match name {
             "br" => self.line_break(line),
             "img" => self.picture(attrs, line),
@@ -268,6 +620,9 @@ impl Builder<'_> {
             _ if is_block(name) => self.break_line(line),
             _ => {}
         }
+        // What its `style` did to its text ends with it (`</span>`, `</summary>`), after its block
+        // (a `</tr>` ends its cell's tags first).
+        self.close_style(name);
     }
 
     /// A `<br>`: a new line in the paragraph or cell (none outside one). One starting a line of
@@ -432,11 +787,8 @@ impl Builder<'_> {
                 self.end_leaf();
                 self.stack.push(Frame::Quote(Vec::new(), line));
             }
-            "summary" => {
-                self.end_leaf();
-                self.bold += 1;
-                self.open_tags.push(("summary".to_owned(), Effect::Bold));
-            }
+            // Bold, by its tag ([`Self::open_tag`]).
+            "summary" => self.end_leaf(),
             "table" => {
                 if let Some(t) = self.html_table.as_mut() {
                     t.nested += 1;
@@ -471,8 +823,10 @@ impl Builder<'_> {
                 {
                     t.align.push(cell_align(attrs));
                 }
+                let tags_at = self.open_tags.len();
                 if let Some(t) = self.html_table.as_mut() {
                     t.cell_open = true;
+                    t.tags_at = tags_at;
                     t.row_th |= name == "th";
                     t.row_td |= name == "td";
                 }
@@ -504,10 +858,7 @@ impl Builder<'_> {
                 self.end_leaf();
                 self.close_through(|f| matches!(f, Frame::Quote(..)));
             }
-            "summary" => {
-                self.end_leaf();
-                self.close_style("summary");
-            }
+            "summary" => self.end_leaf(),
             "table" if nested => {
                 if let Some(t) = self.html_table.as_mut() {
                     t.nested -= 1;
@@ -552,6 +903,8 @@ impl Builder<'_> {
 
     fn start_row(&mut self) {
         self.end_row();
+        // A row whose `</tr>` was left out ends as the next begins, its style too.
+        self.close_style("tr");
         if let Some(t) = self.html_table.as_mut() {
             t.row_open = true;
             t.row_th = false;
@@ -565,9 +918,10 @@ impl Builder<'_> {
     fn end_cell(&mut self) {
         let Some(t) = self.html_table.as_mut().filter(|t| t.cell_open) else { return };
         t.cell_open = false;
+        let tags_at = t.tags_at;
         self.leaf = None;
-        // A cell closes the tags open in it.
-        self.close_tags();
+        // A cell closes the tags opened in it, not a row's or the table's around it.
+        self.close_tags_to(tags_at);
         let cell = self.take_spans();
         if let Some(t) = self.table.as_mut() {
             t.row.push(cell);

@@ -497,6 +497,7 @@ fn styled<'a>(spans: &'a [Span], cx: &Cx, font: FontSpec, color: Color32, width:
     let mut job = LayoutJob::default();
     let mut links: Vec<(usize, usize, &str)> = Vec::new();
     let mut tips: Vec<(usize, usize, String)> = Vec::new();
+    let page = if t.dark { t.window } else { t.grid_bg };
     for s in spans {
         let family = if font.bold || s.style.bold { theme::UI_BOLD } else { theme::UI };
         let mut f = TextFormat::simple(FontId::new(font.size, FontFamily::Name(family.into())), color);
@@ -505,14 +506,31 @@ fn styled<'a>(spans: &'a [Span], cx: &Cx, font: FontSpec, color: Color32, width:
             f.background = if t.dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(14) };
         }
         f.italics = s.style.italic;
-        if s.style.strike {
-            f.strikethrough = Stroke::new(1.0, color);
-        }
-        if s.style.underline {
-            f.underline = Stroke::new(1.0, color);
-        }
         if s.style.mark {
             f.background = if t.dark { Color32::from_rgba_unmultiplied(0xE8, 0xC5, 0x2E, 0x50) } else { Color32::from_rgb(0xFF, 0xF1, 0x8C) };
+        }
+        // Colours HTML gives (`<span style="color: red">`), kept apart from what is behind them.
+        if s.style.color.is_some() || s.style.background.is_some() {
+            let behind = s.style.background.unwrap_or([page.r(), page.g(), page.b()]);
+            if let Some([r, g, b]) = s.style.background {
+                f.background = Color32::from_rgb(r, g, b);
+            }
+            let ink = match s.style.color {
+                Some(ink) => ink,
+                // Text given only a background was written dark on it, as on a white page.
+                None if t.dark => [0x1F, 0x1F, 0x1F],
+                None => [color.r(), color.g(), color.b()],
+            };
+            // A document's colours are chosen for a white page: on the dark one they keep WCAG's
+            // contrast for text; on white only those nearly gone (yellow, white) darken.
+            let [r, g, b] = monun_markdown::readable(ink, behind, if t.dark { 4.5 } else { 2.0 });
+            f.color = Color32::from_rgb(r, g, b);
+        }
+        if s.style.strike {
+            f.strikethrough = Stroke::new(1.0, f.color);
+        }
+        if s.style.underline {
+            f.underline = Stroke::new(1.0, f.color);
         }
         let text = if s.style.field && cx.plain_fields {
             format!("{{{{{}}}}}", s.text)
