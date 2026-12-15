@@ -14,8 +14,17 @@
 //! which then holds just its members. Nodes with no arrows to order them by keep the order they were
 //! written in, and a band across the drawing left empty by lining up closes.
 //!
+//! Groups side by side keep one order in every rank, the one with the fewest arrows between groups
+//! far apart (then the order written), and a long arrow from one group to another passes between
+//! the two. Lining up then moves the nodes and the frames' sides together, each frame the same
+//! across every rank it crosses and as narrow as what it holds, the rest kept outside
+//! (`separation` solves it): each arrow pulls its ends into line, more where it runs on through
+//! stand-ins and less where it leaves a group, so a chain inside a group runs straight and the
+//! arrows out of it bend in the gaps between frames.
+//!
 //! An arrow bends clear of the frames of groups it doesn't join and of the nodes beside its ends,
-//! and a label another arrow runs through moves along its own arrow, out of the way. An arrow
+//! and a label another arrow runs through moves along its own arrow, out of the way; an arrow's
+//! bend keeps clear of the labels of the others. An arrow
 //! crossing ranks runs on straight past what is in them, bending only to get round a node, a frame
 //! or a label in its way, as few times as it can. Labels wider than their nodes keep the nodes of a
 //! rank apart, as Mermaid's labels take room as nodes do, and an arrow into a node under another's
@@ -32,6 +41,8 @@
 use std::collections::HashMap;
 
 use mermaid_rs_renderer::{Direction, Graph, Layout, NodeShape};
+
+use super::separation;
 
 /// The space round the drawing.
 const MARGIN: f32 = 8.0;
@@ -76,6 +87,19 @@ const LOOP_CLEAR: f32 = 8.0;
 const LABEL_CLEAR: f32 = 3.0;
 /// Across the flow between the labels of arrows side by side, or a label and a neighbour's box.
 const LABEL_GAP: f32 = 12.0;
+/// How much an arrow leaving a group pulls, against one inside it ([`pull`]).
+const LEAVING_PULL: f32 = 0.2;
+/// The most passes lining up inside frames takes.
+const FRAME_PASSES: usize = 200;
+/// And the most work: passes times the values and constraints each solves (a large drawing takes
+/// fewer passes).
+const FRAME_WORK: usize = 60_000;
+/// Lining up inside frames has settled once all items move alike within this.
+const SETTLED: f32 = 0.5;
+/// Closer than this an arrow counts as straight, in lining up inside frames.
+const STRAIGHT: f32 = 2.0;
+/// How much the square of an arrow's stretch across counts, against the stretch itself.
+const SQUARE_PULL: f32 = 0.0002;
 
 /// A point or a size along the flow (`main`) and across it (`cross`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,6 +122,9 @@ struct Item {
     /// Ports can spread along its side (a box); other shapes take their arrows at the middle.
     spreads: bool,
     stand_in: bool,
+    /// A place kept for a group in a rank none of its own is in ([`add_skeletons`]): it keeps the
+    /// group's place across the flow there while the ranks are ordered and lined up, then goes.
+    skeleton: bool,
     /// The groups it is in, outermost first.
     groups: Vec<usize>,
     /// Room kept after it across the flow (for an arrow looping out of it and its label, and the
@@ -162,18 +189,26 @@ pub(super) fn relayout(graph: &Graph, layout: &mut Layout) -> bool {
     order(&mut layers);
     reserve_lanes(&mut layers);
     line_up(&mut layers);
+    drop_skeletons(&mut layers);
     close_gaps(&mut layers);
     clear_labels(&mut layers);
     let mains = rank_mains(&layers);
     clear_groups(&mut layers, &mains);
     straighten(&mut layers, &mains);
-    let mut routes = Vec::with_capacity(layers.arrows.len());
-    let mut lanes = 0;
-    for (i, arrow) in layers.arrows.iter().enumerate() {
-        let mut route = route(&layers, &mains, i, &mut lanes);
-        cut(&mut route, &layers, arrow.cut);
-        routes.push(route);
-    }
+    // Routed twice: the second time each arrow's turns keep clear of the labels the first put.
+    let route_all = |labels: &[(usize, [f32; 4])]| {
+        let mut routes = Vec::with_capacity(layers.arrows.len());
+        let mut lanes = 0;
+        for (i, arrow) in layers.arrows.iter().enumerate() {
+            let mut route = route(&layers, &mains, i, &mut lanes, labels);
+            cut(&mut route, &layers, arrow.cut);
+            routes.push(route);
+        }
+        routes
+    };
+    let first = route_all(&[]);
+    let labels = label_boxes(&layers, &first);
+    let mut routes = if labels.is_empty() { first } else { route_all(&labels) };
     slide_labels(&layers, &mut routes);
     write(layout, &ids, &layers, &mains, &routes, graph.direction);
     true
@@ -286,6 +321,7 @@ fn build(graph: &Graph, layout: &Layout, ids: &[String], horizontal: bool) -> Op
             cross: 0.0,
             spreads,
             stand_in: false,
+            skeleton: false,
             groups,
             room: 0.0,
             lane_room: 0.0,
@@ -348,6 +384,7 @@ fn build(graph: &Graph, layout: &Layout, ids: &[String], horizontal: bool) -> Op
                     cross: 0.0,
                     spreads: false,
                     stand_in: true,
+                    skeleton: false,
                     groups: groups.clone(),
                     room: 0.0,
                     lane_room: 0.0,
@@ -509,6 +546,20 @@ fn compact_groups(rank: &mut [usize], pairs: &[(usize, usize)], back: &[bool], o
 
 /// The items next to `item` in the neighbouring rank (`before` the one before it, else after).
 fn neighbours(layers: &Layers, item: usize, before: bool) -> Vec<usize> {
+    // A group's place: the group's items in that rank.
+    if let Some(it) = layers.items.get(item).filter(|it| it.skeleton) {
+        let (Some(&g), Some(next)) = (it.groups.last(), if before { it.rank.checked_sub(1) } else { it.rank.checked_add(1) }) else {
+            return Vec::new();
+        };
+        return layers
+            .ranks
+            .get(next)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&o| layers.items.get(o).is_some_and(|o| o.groups.contains(&g)))
+            .collect();
+    }
     let mut found = Vec::new();
     for arrow in layers.arrows.iter().filter(|a| !a.back && !a.looped) {
         for pair in arrow.path.windows(2) {
@@ -528,6 +579,8 @@ fn neighbours(layers: &Layers, item: usize, before: bool) -> Vec<usize> {
 /// a group's items stay together, the group placed by their average, and items with no neighbours
 /// there keep their places.
 fn order(layers: &mut Layers) {
+    add_skeletons(layers);
+    let places = Places::of(layers);
     for pass in 0..ORDER_PASSES {
         let down = pass % 2 == 0;
         let count = layers.ranks.len();
@@ -542,7 +595,7 @@ fn order(layers: &mut Layers) {
                     ((!near.is_empty()).then(|| near.iter().sum::<f32>() / near.len() as f32), item)
                 })
                 .collect();
-            let sorted = by_groups(layers, keyed, 0);
+            let sorted = by_groups(layers, keyed, 0, &places);
             if let Some(slot) = layers.ranks.get_mut(r) {
                 *slot = sorted;
             }
@@ -554,10 +607,46 @@ fn order(layers: &mut Layers) {
 /// neighbours in the rank before (or after).
 type Keyed = (Option<f32>, usize);
 
+/// What orders the groups of a rank among themselves: each group's place among the groups beside
+/// it ([`sibling_places`]), and for each stand-in the two ends of its arrow.
+struct Places {
+    group: Vec<usize>,
+    ends: Vec<Option<(usize, usize)>>,
+}
+
+impl Places {
+    fn of(layers: &Layers) -> Self {
+        let mut ends = vec![None; layers.items.len()];
+        for arrow in layers.arrows.iter().filter(|a| !a.looped && a.path.len() > 2) {
+            let (Some(&first), Some(&last)) = (arrow.path.first(), arrow.path.last()) else { continue };
+            for &s in arrow.path.iter().skip(1).take(arrow.path.len() - 2) {
+                if let Some(e) = ends.get_mut(s) {
+                    *e = Some((first, last));
+                }
+            }
+        }
+        Self { group: sibling_places(layers), ends }
+    }
+
+    /// Between which places of the groups at nesting `depth` stand-in `item` belongs: those its
+    /// arrow's two ends are in, when both are in one there (and not the same).
+    fn between(&self, layers: &Layers, item: usize, depth: usize) -> Option<(usize, usize)> {
+        let (first, last) = self.ends.get(item).copied().flatten()?;
+        let group = |i: usize| layers.items.get(i).and_then(|it| it.groups.get(depth)).copied();
+        let (a, b) = (self.group.get(group(first)?).copied()?, self.group.get(group(last)?).copied()?);
+        (a != b).then(|| (a.min(b), a.max(b)))
+    }
+}
+
+/// A group at some depth (or none: one item alone) and its items in a rank, in order.
+type Members = (Option<usize>, Vec<usize>);
+
 /// `keyed` items (in their present order) ordered as Mermaid orders a rank: the items of each group
 /// (at nesting `depth` and below) kept together and ordered among themselves first, then the groups
 /// and the items in none [`interleaved`], a group by the average key of its items that have one.
-fn by_groups(layers: &Layers, keyed: Vec<Keyed>, depth: usize) -> Vec<usize> {
+/// The groups then take the places among themselves `places` gives them, the same in every rank,
+/// so each group's frame can hold its own without the others in the way.
+fn by_groups(layers: &Layers, keyed: Vec<Keyed>, depth: usize, places: &Places) -> Vec<usize> {
     // Blocks: one per group at this depth, one per item in none.
     let mut blocks: Vec<(Option<usize>, Vec<Keyed>)> = Vec::new();
     for (key, item) in keyed {
@@ -567,16 +656,197 @@ fn by_groups(layers: &Layers, keyed: Vec<Keyed>, depth: usize) -> Vec<usize> {
             None => blocks.push((group, vec![(key, item)])),
         }
     }
-    let entries: Vec<(Option<f32>, Vec<usize>)> = blocks
+    let entries: Vec<(Option<f32>, Members)> = blocks
         .into_iter()
         .map(|(group, list)| {
             let keys: Vec<f32> = list.iter().filter_map(|(k, _)| *k).collect();
             let key = (!keys.is_empty()).then(|| keys.iter().sum::<f32>() / keys.len() as f32);
-            let items = if group.is_some() { by_groups(layers, list, depth + 1) } else { list.into_iter().map(|(_, i)| i).collect() };
-            (key, items)
+            let items = if group.is_some() { by_groups(layers, list, depth + 1, places) } else { list.into_iter().map(|(_, i)| i).collect() };
+            (key, (group, items))
         })
         .collect();
-    interleaved(entries).into_iter().flatten().collect()
+    let mut sorted = interleaved(entries);
+    // The groups into their own places, where groups are.
+    let slots: Vec<usize> = (0..sorted.len()).filter(|&k| sorted.get(k).is_some_and(|e| e.0.is_some())).collect();
+    let mut groups: Vec<Members> = slots.iter().filter_map(|&k| sorted.get_mut(k).map(std::mem::take)).collect();
+    groups.sort_by_key(|(g, _)| g.and_then(|g| places.group.get(g).copied()).unwrap_or(usize::MAX));
+    for (&k, entry) in slots.iter().zip(groups) {
+        if let Some(slot) = sorted.get_mut(k) {
+            *slot = entry;
+        }
+    }
+    between_its_groups(layers, &mut sorted, depth, places);
+    sorted.into_iter().flat_map(|(_, items)| items).collect()
+}
+
+/// Moves each stand-in of an arrow between two groups (at nesting `depth`) to the nearest place in
+/// the rank between them: after the groups placed before both, before those placed after both, so
+/// the arrow runs down the gap between them rather than round the others.
+fn between_its_groups(layers: &Layers, blocks: &mut Vec<Members>, depth: usize, places: &Places) {
+    let place_of = |block: &Members| block.0.and_then(|g| places.group.get(g).copied());
+    let movers: Vec<usize> = blocks
+        .iter()
+        .filter(|(g, items)| g.is_none() && items.len() == 1)
+        .filter_map(|(_, items)| items.first().copied())
+        .filter(|&i| layers.items.get(i).is_some_and(|it| it.stand_in && !it.skeleton))
+        .collect();
+    for item in movers {
+        let Some((lo, hi)) = places.between(layers, item, depth) else { continue };
+        let Some(now) = blocks.iter().position(|(g, items)| g.is_none() && items.first() == Some(&item)) else { continue };
+        let block = blocks.remove(now);
+        // A place `k` (before block `k`) is between the two when no group placed after both comes
+        // before it and none placed before both after it.
+        let fits =
+            |k: usize| blocks.iter().take(k).filter_map(place_of).all(|p| p < hi) && blocks.iter().skip(k).filter_map(place_of).all(|p| p > lo);
+        let best = (0..=blocks.len()).filter(|&k| fits(k)).min_by_key(|&k| k.abs_diff(now)).unwrap_or(now);
+        blocks.insert(best.min(blocks.len()), block);
+    }
+}
+
+/// Keeps a place for each group in each rank its frame crosses that none of its own items is in
+/// (a skeleton item in the group), innermost groups first, so the ranks' order says on which side
+/// of the frame the items there are.
+fn add_skeletons(layers: &mut Layers) {
+    let mut by_size: Vec<usize> = (0..layers.groups.len()).collect();
+    by_size.sort_by_key(|&g| layers.groups.get(g).map_or(0, |gr| gr.members.len()));
+    for g in by_size {
+        let Some((first, last)) = rank_span(layers, g) else { continue };
+        let chain = group_chain(layers, g);
+        for r in first..=last {
+            let empty = layers.ranks.get(r).is_some_and(|rank| !rank.iter().any(|&i| layers.items.get(i).is_some_and(|it| it.groups.contains(&g))));
+            if !empty {
+                continue;
+            }
+            layers.items.push(Item {
+                size: at(0.0, 0.0),
+                rank: r,
+                cross: 0.0,
+                spreads: false,
+                stand_in: true,
+                skeleton: true,
+                groups: chain.clone(),
+                room: 0.0,
+                lane_room: 0.0,
+                reach: [0.0; 2],
+            });
+            let id = layers.items.len() - 1;
+            if let Some(rank) = layers.ranks.get_mut(r) {
+                rank.push(id);
+            }
+        }
+    }
+}
+
+/// Takes the skeleton items out again, once the ranks are lined up.
+fn drop_skeletons(layers: &mut Layers) {
+    let Some(first) = layers.items.iter().position(|it| it.skeleton) else { return };
+    layers.items.truncate(first);
+    for rank in &mut layers.ranks {
+        rank.retain(|&i| i < first);
+    }
+}
+
+/// The first and last ranks of a group's members.
+fn rank_span(layers: &Layers, g: usize) -> Option<(usize, usize)> {
+    let ranks = layers.groups.get(g)?.members.iter().filter_map(|&m| layers.items.get(m)).map(|it| it.rank);
+    Some((ranks.clone().min()?, ranks.max()?))
+}
+
+/// `g` and the groups holding it, outermost first.
+fn group_chain(layers: &Layers, g: usize) -> Vec<usize> {
+    let mut chain = vec![g];
+    let mut at = layers.groups.get(g).and_then(|gr| gr.parent);
+    while let Some(p) = at {
+        if chain.contains(&p) || chain.len() > layers.groups.len() {
+            break;
+        }
+        chain.push(p);
+        at = layers.groups.get(p).and_then(|gr| gr.parent);
+    }
+    chain.reverse();
+    chain
+}
+
+/// Each group's place among the groups beside it (with the same group holding them): the order
+/// that keeps those linked by arrows nearest one another, the more arrows the nearer, and of
+/// orders as good the one nearest the order they were written in.
+fn sibling_places(layers: &Layers) -> Vec<usize> {
+    let n = layers.groups.len();
+    let mut places: Vec<usize> = (0..n).collect();
+    for parent in std::iter::once(None).chain((0..n).map(Some)) {
+        let children: Vec<usize> = (0..n).filter(|&g| layers.groups.get(g).is_some_and(|gr| gr.parent == parent)).collect();
+        if children.len() < 2 {
+            continue;
+        }
+        // The child of `parent` an item is in.
+        let child_of = |item: usize| {
+            let chain = &layers.items.get(item)?.groups;
+            let at = match parent {
+                None => 0,
+                Some(p) => chain.iter().position(|&g| g == p)? + 1,
+            };
+            children.iter().position(|c| chain.get(at) == Some(c))
+        };
+        let mut links = vec![vec![0.0f32; children.len()]; children.len()];
+        for arrow in layers.arrows.iter().filter(|a| !a.looped) {
+            let (Some(a), Some(b)) = (arrow.path.first().and_then(|&i| child_of(i)), arrow.path.last().and_then(|&i| child_of(i))) else { continue };
+            if a != b {
+                for (x, y) in [(a, b), (b, a)] {
+                    if let Some(l) = links.get_mut(x).and_then(|row| row.get_mut(y)) {
+                        *l += 1.0;
+                    }
+                }
+            }
+        }
+        for (pos, k) in nearest_order(&links).into_iter().enumerate() {
+            if let Some(slot) = children.get(k).and_then(|&g| places.get_mut(g)) {
+                *slot = pos;
+            }
+        }
+    }
+    places
+}
+
+/// The order of `links.len()` things that puts linked ones nearest (the sum of links times how far
+/// apart), and of orders as good the one with fewest pairs turned round; as they are past seven.
+fn nearest_order(links: &[Vec<f32>]) -> Vec<usize> {
+    let k = links.len();
+    let mut order: Vec<usize> = (0..k).collect();
+    if k > 7 {
+        return order;
+    }
+    let cost = |order: &[usize]| {
+        let mut pos = vec![0usize; k];
+        for (p, &t) in order.iter().enumerate() {
+            if let Some(slot) = pos.get_mut(t) {
+                *slot = p;
+            }
+        }
+        let mut total = 0.0;
+        let mut turned = 0;
+        for a in 0..k {
+            for b in a + 1..k {
+                let (pa, pb) = (pos.get(a).copied().unwrap_or(0), pos.get(b).copied().unwrap_or(0));
+                total += links.get(a).and_then(|r| r.get(b)).copied().unwrap_or(0.0) * pa.abs_diff(pb) as f32;
+                turned += usize::from(pa > pb);
+            }
+        }
+        (total, turned)
+    };
+    let mut best = (order.clone(), cost(&order));
+    // Every order, in turn (the next permutation in lexical order).
+    while let Some(i) = (1..k).rev().find(|&i| order.get(i - 1) < order.get(i)) {
+        let Some(j) = (i..k).rev().find(|&j| order.get(j) > order.get(i - 1)) else { break };
+        order.swap(i - 1, j);
+        if let Some(tail) = order.get_mut(i..) {
+            tail.reverse();
+        }
+        let c = cost(&order);
+        if c.0 < best.1.0 - 1e-3 || (c.0 < best.1.0 + 1e-3 && c.1 < best.1.1) {
+            best = (order.clone(), c);
+        }
+    }
+    best.0
 }
 
 /// Entries put in order as Mermaid puts them: those with a key by their keys, those without kept in
@@ -672,6 +942,9 @@ fn line_up(layers: &mut Layers) {
         let wanted: Vec<f32> = vec![f32::NAN; layers.ranks.get(r).map_or(0, Vec::len)];
         settle(layers, r, &wanted);
     }
+    if !layers.groups.is_empty() && line_up_in_frames(layers) {
+        return;
+    }
     for pass in 0..ALIGN_PASSES {
         let down = pass % 2 == 0;
         let count = layers.ranks.len();
@@ -690,6 +963,181 @@ fn line_up(layers: &mut Layers) {
             settle(layers, r, &wanted);
         }
     }
+}
+
+/// Lines up the ranks as [`line_up`] does, but with each group's frame in the way: its two sides
+/// across the flow, the same in every rank its frame crosses, hold its own items and keep the rest
+/// out, and the frames of groups side by side keep apart, in the order the ranks give them.
+///
+/// Each arrow between neighbouring ranks pulls its two ends together, both alike (so nothing
+/// drifts), as hard as [`pull`] weighs it; each pass moves every item halfway to where its arrows
+/// would have it, as near as the constraints let, until the drawing settles. `false` when the
+/// constraints can't all hold (then the ranks are as they were).
+fn line_up_in_frames(layers: &mut Layers) -> bool {
+    let n = layers.items.len();
+    let gaps = frame_gaps(layers);
+    // Each item's arrows: the item at the other end and the pull.
+    let mut links: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    for arrow in layers.arrows.iter().filter(|a| !a.back && !a.looped) {
+        for pair in arrow.path.windows(2) {
+            if let [a, b] = *pair {
+                let w = pull(layers, a, b);
+                if let Some(l) = links.get_mut(a) {
+                    l.push((b, w));
+                }
+                if let Some(l) = links.get_mut(b) {
+                    l.push((a, w));
+                }
+            }
+        }
+    }
+    let mut walls: Vec<f32> = (0..layers.groups.len())
+        .flat_map(|g| {
+            let (lo, hi) = own_extent(layers, g);
+            [lo, hi]
+        })
+        .collect();
+    let passes = FRAME_PASSES.min(FRAME_WORK / (n + walls.len() + gaps.len()).max(1)).max(8);
+    for pass in 0..passes {
+        let mut desired: Vec<f32> = Vec::with_capacity(n + walls.len());
+        let mut weights: Vec<f32> = Vec::with_capacity(n + walls.len());
+        for (item, its) in layers.items.iter().zip(&links) {
+            // Each arrow weighed by how far apart its ends are (least total length, as a median
+            // has it, rather than least squares), and a little by its square (between two pulling
+            // alike, the middle).
+            let (mut total, mut sum) = (0.0, 0.0);
+            for &(o, w) in its {
+                let Some(other) = layers.items.get(o) else { continue };
+                let k = w * (1.0 / (other.cross - item.cross).abs().max(STRAIGHT) + SQUARE_PULL);
+                total += k;
+                sum += k * other.cross;
+            }
+            if pass == 0 || total <= 0.0 {
+                desired.push(item.cross);
+                weights.push(0.01);
+                continue;
+            }
+            desired.push((item.cross + sum / total) / 2.0);
+            weights.push(total);
+        }
+        desired.extend(walls.iter().copied());
+        weights.extend(std::iter::repeat_n(1e-4, walls.len()));
+        let Some(x) = separation::solve(&desired, &weights, &gaps) else { return false };
+        // Settled once all move alike (the drawing may still move as a whole).
+        let (lo, hi) = layers
+            .items
+            .iter()
+            .zip(&x)
+            .filter(|(it, _)| !it.skeleton)
+            .fold((f32::MAX, f32::MIN), |(lo, hi), (it, v)| (lo.min(v - it.cross), hi.max(v - it.cross)));
+        for (item, &v) in layers.items.iter_mut().zip(&x) {
+            item.cross = v;
+        }
+        walls.clear();
+        walls.extend(x.iter().skip(n).copied());
+        if pass > 0 && hi - lo < SETTLED {
+            break;
+        }
+    }
+    true
+}
+
+/// How hard the arrow between neighbouring items `a` and `b` pulls them into line: as Gansner's
+/// network simplex has it, more where it runs on through stand-ins (2 to one, 8 between two), so a
+/// long arrow runs straight and bends near its ends; and less where it leaves a group, so a chain
+/// inside a group runs straight and the arrow out bends in the gap between the frames.
+fn pull(layers: &Layers, a: usize, b: usize) -> f32 {
+    let (Some(ia), Some(ib)) = (layers.items.get(a), layers.items.get(b)) else { return 0.0 };
+    let base = match (ia.stand_in, ib.stand_in) {
+        (true, true) => 8.0,
+        (false, false) => 1.0,
+        _ => 2.0,
+    };
+    if ia.groups == ib.groups { base } else { base * LEAVING_PULL }
+}
+
+/// How far across the flow a group's own items reach, its padding with them (where its frame's
+/// sides start).
+fn own_extent(layers: &Layers, g: usize) -> (f32, f32) {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for item in layers.items.iter().filter(|it| it.groups.contains(&g)) {
+        lo = lo.min(item.cross - item.size.cross / 2.0 - GROUP_PAD);
+        hi = hi.max(item.cross + item.size.cross / 2.0 + item.room + GROUP_PAD);
+    }
+    if lo > hi { (0.0, 0.0) } else { (lo, hi) }
+}
+
+/// The constraints [`line_up_in_frames`] keeps, on the items (by their numbers) and each group's
+/// two sides (after them, two for each group): each rank's items apart in their order, each
+/// group's own items and groups inside its sides with its padding (and its title, on that side),
+/// as wide as its title, the items beside it outside, and the frames beside it apart.
+fn frame_gaps(layers: &Layers) -> Vec<separation::Gap> {
+    use separation::Gap;
+    let n = layers.items.len();
+    let sides = |g: usize| (n + 2 * g, n + 2 * g + 1);
+    let mut gaps = Vec::new();
+    for rank in &layers.ranks {
+        let real: Vec<usize> = rank.iter().copied().filter(|&i| layers.items.get(i).is_some_and(|it| !it.skeleton)).collect();
+        for pair in real.windows(2) {
+            if let [a, b] = *pair
+                && let (Some(ia), Some(ib)) = (layers.items.get(a), layers.items.get(b))
+            {
+                gaps.push(Gap { left: a, right: b, gap: apart(layers, ia, ib) });
+            }
+        }
+    }
+    let crosslow = layers.title_side == TitleSide::CrossLow;
+    for (g, group) in layers.groups.iter().enumerate() {
+        let (lo, hi) = sides(g);
+        let title = if crosslow { title_room(group) } else { 0.0 };
+        gaps.push(Gap { left: lo, right: hi, gap: if crosslow { 0.0 } else { group.title.0 + 2.0 * GROUP_PAD } });
+        for (i, item) in layers.items.iter().enumerate().filter(|(_, it)| it.groups.last() == Some(&g)) {
+            // A skeleton anywhere inside; an arrow passing clear of the sides; a node with the padding.
+            let (before, after) = match (item.skeleton, item.stand_in && item.size.main <= 0.0) {
+                (true, _) => (0.0, 0.0),
+                (false, true) => (PASS_GAP, PASS_GAP),
+                (false, false) => (GROUP_PAD + title, GROUP_PAD),
+            };
+            gaps.push(Gap { left: lo, right: i, gap: before + item.size.cross / 2.0 });
+            gaps.push(Gap { left: i, right: hi, gap: item.size.cross / 2.0 + item.room + after });
+        }
+        for (c, _) in layers.groups.iter().enumerate().filter(|(_, child)| child.parent == Some(g)) {
+            let (clo, chi) = sides(c);
+            gaps.push(Gap { left: lo, right: clo, gap: GROUP_PAD + title });
+            gaps.push(Gap { left: chi, right: hi, gap: GROUP_PAD });
+        }
+        // In each rank its frame crosses, the items beside its own outside it.
+        let Some((first, last)) = rank_span(layers, g) else { continue };
+        for rank in layers.ranks.iter().take(last + 1).skip(first) {
+            let inside = |i: &usize| layers.items.get(*i).is_some_and(|it| it.groups.contains(&g));
+            let (Some(start), Some(end)) = (rank.iter().position(inside), rank.iter().rposition(inside)) else { continue };
+            let beside = |i: Option<&usize>| i.copied().filter(|&i| layers.items.get(i).is_some_and(|it| !it.skeleton));
+            let clear = |it: &Item| if it.stand_in && it.size.main <= 0.0 { PASS_GAP } else { NODE_GAP / 2.0 };
+            if let Some(j) = beside(start.checked_sub(1).and_then(|k| rank.get(k)))
+                && let Some(it) = layers.items.get(j)
+            {
+                gaps.push(Gap { left: j, right: lo, gap: it.size.cross / 2.0 + it.room + clear(it) });
+            }
+            if let Some(j) = beside(rank.get(end + 1))
+                && let Some(it) = layers.items.get(j)
+            {
+                gaps.push(Gap { left: hi, right: j, gap: it.size.cross / 2.0 + clear(it) });
+            }
+        }
+    }
+    // Frames side by side, in their places, apart.
+    let places = sibling_places(layers);
+    for g in 0..layers.groups.len() {
+        for h in 0..layers.groups.len() {
+            let (Some(a), Some(b)) = (layers.groups.get(g), layers.groups.get(h)) else { continue };
+            let (Some(sa), Some(sb)) = (rank_span(layers, g), rank_span(layers, h)) else { continue };
+            let before = places.get(g) < places.get(h);
+            if g != h && a.parent == b.parent && before && sa.0 <= sb.1 && sb.0 <= sa.1 {
+                gaps.push(Gap { left: sides(g).1, right: sides(h).0, gap: NODE_GAP / 2.0 });
+            }
+        }
+    }
+    gaps
 }
 
 /// The middle of `places` (between the middle two of an even count), NaN for none. The median
@@ -1123,7 +1571,7 @@ fn port_of(layers: &Layers, item: usize, i: usize, out: bool) -> f32 {
 
 /// The points of arrow `i`, with its label's centre; `lanes` counts the lanes taken by arrows going
 /// back.
-fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize) -> Route {
+fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize, labels: &[(usize, [f32; 4])]) -> Route {
     let Some(arrow) = layers.arrows.get(i) else { return Route { points: Vec::new(), label: None, slide: None } };
     if arrow.looped {
         return loop_route(layers, mains, arrow);
@@ -1154,6 +1602,7 @@ fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize) -> Route {
     stops.push(end);
     let (outs, out_k) = fan(layers, first, i, true);
     let (ins, in_k) = fan(layers, last, i, false);
+    let others: Vec<[f32; 4]> = labels.iter().filter(|(j, _)| *j != i).map(|(_, b)| *b).collect();
     let last_stop = stops.len().saturating_sub(1);
     let mut points = vec![start];
     let mut label = None;
@@ -1182,7 +1631,7 @@ fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize) -> Route {
             _ => Bend::Middle,
         };
         let ends = (arrow.path.get(n).copied().unwrap_or(first), arrow.path.get(n + 1).copied().unwrap_or(last));
-        let turn = clear_turn(layers, mains, ends, (from, stop), turn_of(from, stop, bend));
+        let turn = clear_turn(layers, mains, ends, (from, stop), turn_of(from, stop, bend), &others);
         let (segment, run) = elbow(from, stop, bend, turn);
         points.extend(segment);
         if labelled.is_some() {
@@ -1390,6 +1839,20 @@ fn edges_near(layers: &Layers, mains: &[f32], s: usize) -> Vec<f32> {
     out
 }
 
+/// The labels of `routes`, by arrow, as boxes (along, across, along, across) with the room kept round
+/// a label.
+fn label_boxes(layers: &Layers, routes: &[Route]) -> Vec<(usize, [f32; 4])> {
+    routes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let (at, size) = (r.label?, layers.arrows.get(i)?.label?);
+            let (m, c) = (size.main / 2.0 + LABEL_CLEAR, size.cross / 2.0 + LABEL_CLEAR);
+            Some((i, [at.main - m, at.cross - c, at.main + m, at.cross + c]))
+        })
+        .collect()
+}
+
 /// Each label another arrow runs through moved along its own arrow's straight run to the nearest
 /// place none does, if there is one (an arrow bending round a group's frame crossed the label of a
 /// straight arrow beside it).
@@ -1549,10 +2012,12 @@ fn turn_of(a: At, b: At, bend: Bend) -> f32 {
 }
 
 /// Where a segment from `a` to `b` (between items `ends`) bends, moved off `turn` when the stretch
-/// across the flow there would cut through the frame of a group neither end is in, or a node of
-/// either end's rank: to the nearest place along the flow clear of them all, if there is one
-/// between its ends (an arrow leaving a node beside a wider group went down through the group).
-fn clear_turn(layers: &Layers, mains: &[f32], ends: (usize, usize), (a, b): (At, At), turn: f32) -> f32 {
+/// across the flow there would cut through the frame of a group neither end is in or a node of
+/// either end's rank (an arrow leaving a node beside a wider group went down through the group), or
+/// when the segment would run through one of `labels` (other arrows' labels, with the room round
+/// them): to the nearest place along the flow between its ends clear of them all, else of the
+/// frames and nodes alone, if there is one.
+fn clear_turn(layers: &Layers, mains: &[f32], ends: (usize, usize), (a, b): (At, At), turn: f32, labels: &[[f32; 4]]) -> f32 {
     let (Some(ia), Some(ib)) = (layers.items.get(ends.0), layers.items.get(ends.1)) else { return turn };
     let (lo, hi) = (a.cross.min(b.cross) + 0.5, a.cross.max(b.cross) - 0.5);
     if hi <= lo {
@@ -1574,15 +2039,27 @@ fn clear_turn(layers: &Layers, mains: &[f32], ends: (usize, usize), (a, b): (At,
         }
     }
     let inside = |t: f32| blocked.iter().any(|&(b0, b1)| t > b0 && t < b1);
-    if !inside(turn) {
+    // A label in the way: of the stretch across, of the run from `a` to the turn, or of the run on.
+    let on_label = |t: f32| {
+        labels.iter().any(|l| {
+            let across = l[1] < hi && l[3] > lo && t > l[0] && t < l[2];
+            let before = a.cross > l[1] && a.cross < l[3] && l[0] < t && l[2] > a.main;
+            let after = b.cross > l[1] && b.cross < l[3] && l[0] < b.main && l[2] > t;
+            across || before || after
+        })
+    };
+    if !inside(turn) && !on_label(turn) {
         return turn;
     }
-    blocked
+    let places: Vec<f32> = blocked
         .iter()
         .flat_map(|&(b0, b1)| [b0, b1])
+        .chain(labels.iter().flat_map(|l| [l[0], l[2]]))
         .filter(|&t| t > a.main + 1.0 && t < b.main - 1.0 && !inside(t))
-        .min_by(|x, y| (x - turn).abs().total_cmp(&(y - turn).abs()))
-        .unwrap_or(turn)
+        .collect();
+    let nearest = |ok: &dyn Fn(f32) -> bool| places.iter().copied().filter(|&t| ok(t)).min_by(|x, y| (x - turn).abs().total_cmp(&(y - turn).abs()));
+    let clear = nearest(&|t| !on_label(t));
+    if inside(turn) { clear.or_else(|| nearest(&|_| true)).unwrap_or(turn) } else { clear.unwrap_or(turn) }
 }
 
 /// The points after `a` of a segment to `b`, bending once across the flow at `turn`, and its
@@ -1633,7 +2110,7 @@ fn lane_group(layers: &Layers, arrow: &Arrow) -> Option<usize> {
 
 /// The last item of `group` across the flow in rank `r`.
 fn last_in(layers: &Layers, r: usize, group: usize) -> Option<usize> {
-    layers.ranks.get(r)?.iter().rev().copied().find(|&i| layers.items.get(i).is_some_and(|it| it.groups.contains(&group)))
+    layers.ranks.get(r)?.iter().rev().copied().find(|&i| layers.items.get(i).is_some_and(|it| !it.skeleton && it.groups.contains(&group)))
 }
 
 /// The ranks an arrow passes, from its lower end's to its higher end's.
@@ -1927,9 +2404,9 @@ mod tests {
         (layout, ours)
     }
 
-    const SAMPLES: [&str; 19] = [
+    const SAMPLES: [&str; 20] = [
         "flowchart LR\n    U[\"업로드<br>로컬 NAS /share/files\"] -->|\"sendFile 배치<br>ECM 등록 · 로컬 삭제\"| E[\"ECM 문서\"]\n    E -->|\"ECM 자동 변환\"| P[\"PDF 변환본\"]\n    E -->|\"OCR 마스킹 배치<br>editDocument 버전업\"| M[\"마스킹본<br>ECM 최신 버전\"]\n    P -->|\"뷰어 주석 저장<br>changePdf\"| P2[\"주석 PDF\"]\n    M --> D1[\"downloadFile<br>/api/cmmn/file/{fileId}\"]\n    P2 --> D2[\"downloadPdfFile<br>/api/cmmn/file/{fileId}/pdf\"]",
-        "flowchart LR\n    A[\"운영 레거시 DB\"] -->|\"1 시험 이관<br>공고 1개 사람 + 첨부 메타\"| B[\"개발 DB\"]\n    N[\"운영 레거시 NAS\"] -->|\"2 그 파일만 임시 복사\"| L[\"로컬 폴더\"]\n    B --> APP[\"3 로컬 isbm\"]\n    L --> APP\n    APP -->|\"4 해시 대조 · 이력 확인\"| X[\"5 같은 날 삭제\"]",
+        "flowchart LR\n    A[\"운영 레거시 DB\"] -->|\"1 시험 이관<br>공고 1개 사람 + 첨부 메타\"| B[\"개발 DB\"]\n    N[\"운영 레거시 NAS\"] -->|\"2 그 파일만 임시 복사\"| L[\"로컬 폴더\"]\n    B --> APP[\"3 로컬 앱\"]\n    L --> APP\n    APP -->|\"4 해시 대조 · 이력 확인\"| X[\"5 같은 날 삭제\"]",
         "flowchart TD\n    A[시작] --> B{확인}\n    B -->|예| C[처리]\n    B -->|아니오| D[다시 보기]\n    D --> B",
         "flowchart TD\n    A((원)) --> B([둥근 모양])\n    A --> C{조건}\n    C -->|예| D[(DB)]\n    C -->|아니오| E>깃발]\n    D --> F[끝]\n    E --> F\n    B --> F",
         "flowchart RL\n    A[하나] -->|첫째| B[둘]\n    B --> C[셋]\n    A --> C",
@@ -1963,6 +2440,8 @@ mod tests {
         "stateDiagram-v2\n    [*] --> 대기\n    대기 --> 승인 : 승인함 + 본인확인\n    대기 --> 거절 : 승인하지 않음\n    승인 --> 거절 : 취소 - 기록 즉시 삭제\n    거절 --> 승인 : 다시 승인 - 본인확인 다시\n    승인 --> 만료 : 보관기간 경과 - 기록 삭제\n    거절 --> [*]\n    만료 --> [*]",
         // Two arrows going down far, past a group, the nodes beside it and into another group.
         "flowchart TB\n    S[(\"판매 기록<br>예전 표\")]\n    L[(\"발급 대장<br>DOC_LEDGER<br>옮겨 온 표\")]\n    C[\"공통 모듈<br>대장 읽기(5년 안)<br>규칙 일곱 가지\"]\n    subgraph PT[\"고객 — 내 서류 신청(예전 화면)\"]\n        direction TB\n        PS[\"판매 행<br>목록 쿼리\"]\n        PL[\"예전 행 붙이기<br>appendRows\"]\n        PV[\"한 목록에 모두<br>골라서 신청\"]\n        PW[\"신청 저장 POST /api/docs<br>applyLedger — 대장 다시 읽기\"]\n        PS --> PV\n        PL --> PV\n        PV --> PW\n    end\n    subgraph AD[\"관리자 — 대장 발급 /docs/ledger\"]\n        direction TB\n        AN[\"발급 이력<br>GET history\"]\n        AF[\"발급 창 — 대장 찾기<br>GET list\"]\n        AI[\"발급 정보 창<br>POST issue\"]\n        AN -->|\"발급\"| AF\n        AF --> AI\n    end\n    S --> PS\n    L --> C\n    C --> PL\n    C --> AI\n    L --> AF\n    PW --> P[(\"발급본<br>DOC_ISSUED\")]\n    AI --> P\n    P -->|\"대장 행이 있으면 · 본인 N / 대리 Y\"| H[(\"연결 이력<br>DOC_LINK\")]\n    P -->|\"연결 행 없음\"| CI[\"예전 발급 관리<br>판매 발급만\"]\n    H -->|\"연결 행 있음\"| AN",
+        // Five groups side by side, each reaching over many ranks, arrows between them all.
+        "flowchart TB\n    subgraph HQ[\"본사 화면\"]\n        H1[\"1 메뉴 등록<br>빵 · 케이크 · 쿠키<br>음료 · 선물 세트\"]\n        H2[\"2 행사 · 추첨\"]\n        H6[\"6 재고 확인<br>수량 입력 · 마감 버튼\"]\n        HB[\"6 자동 마감 작업<br>영업 끝난 다음 날\"]\n    end\n    subgraph APP[\"주문 앱\"]\n        O1[\"2 주문\"]\n        O7[\"7 내 주문 · 영수증\"]\n    end\n    subgraph SHOP[\"매장 DB\"]\n        TP[(\"TEMPLATE<br>화면 모양 옛 · 새\")]\n        MN[(\"MENU<br>메뉴 · 분류\")]\n        BK[(\"BAKE_DAY<br>굽는 날\")]\n        FM[(\"FARM_ITEM<br>농장 재료 지정<br>옛 메뉴만\")]\n        EV[(\"EVENT<br>행사 · 기간\")]\n        OR[(\"ORDER<br>주문서 · 주문자 아이디\")]\n        WN[(\"WINNER<br>추첨 결과\")]\n        MB[(\"MEMBER<br>손님 아이디 · 카드 번호\")]\n        IN[(\"IN_HARVEST<br>들어온 수확 · 품목별\")]\n        IG[(\"IN_GRADE<br>등급별 수확\")]\n        SD[(\"STOCK_DAY<br>날짜별 남은 수량\")]\n        ST[(\"STOCK<br>판매율 · 마감 · 영수증 번호\")]\n    end\n    subgraph SHIP[\"배송 서버\"]\n        S3[\"3 보내기 /order<br>메뉴 · 주문자\"]\n        S5[\"5 받기 작업 매일<br>새벽 수확량<br>아침 등급표\"]\n        S7[\"7 다른 매장<br>재고 정보 제공\"]\n    end\n    subgraph FARM[\"협력 농장 farm.example — 밭\"]\n        F3[(\"FARM_ORDER<br>FARM_ORDER_ITEM<br>받은 메뉴 · 주문자\")]\n        F4[\"4 농부가 밭에서 수확<br>같은 아이디로 기록\"]\n        FH[(\"V_HARVEST<br>품목별 수확 기록\")]\n        FG[(\"V_GRADE<br>등급 분류<br>상품 · 보통 · 가공용\")]\n    end\n\n    TP -.->|\"어느 화면을 쓰나\"| H1\n    H1 --> MN\n    H1 --> BK\n    H1 -->|\"옛 메뉴만\"| FM\n    H2 --> EV\n    O1 --> OR\n    H2 --> WN\n    MN -->|\"3\"| S3\n    OR -->|\"3\"| S3\n    S3 --> F3\n    F4 --> FH\n    FH -->|\"등급으로 나눔\"| FG\n    FH --> S5\n    FG --> S5\n    S5 -->|\"5\"| IN\n    S5 -->|\"5\"| IG\n    FM -->|\"지정 재료\"| H6\n    IN -->|\"농부 = 주문자 아이디<br>옛 방식 확인\"| H6\n    IG -->|\"카드 = 손님 번호\"| MB\n    MB -->|\"새 수량 표시<br>선물 → 상품 · 그 밖 → 보통\"| H6\n    MB -->|\"보통 등급 열 개\"| HB\n    H6 --> SD\n    HB --> SD\n    SD --> ST\n    ST --> O7\n    ST --> S7\n    ST -.->|\"옛 메뉴만<br>마감 뒤 주문자 다시 보냄\"| S3",
     ];
 
     const GROUP_AND_DECISION: usize = 9;
@@ -1970,6 +2449,7 @@ mod tests {
     const DECISION_FIRST: usize = 13;
     const ANSWERS_IN_GROUPS: usize = 15;
     const LONG_ARROWS: usize = 18;
+    const FIVE_GROUPS: usize = 19;
 
     fn meet(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[2] - 0.5 && b[0] < a[2] - 0.5 && a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5
@@ -2200,14 +2680,16 @@ mod tests {
 
     #[test]
     fn an_arrow_keeps_out_of_the_frames_of_groups_it_does_not_join() {
-        for source in SAMPLES {
+        for (k, source) in SAMPLES.iter().enumerate() {
             let (layout, _) = laid(source);
             // An end's nodes: a group's for an arrow from or to the group.
             let nodes_of = |id: &String| match layout.nodes.get(id).and_then(|n| n.anchor_subgraph).and_then(|s| layout.subgraphs.get(s)) {
                 Some(sub) => sub.nodes.clone(),
                 None => vec![id.clone()],
             };
-            for e in &layout.edges {
+            // But the order app's arrow to the shop's tables, the office group between them and as
+            // tall as the drawing: it crosses it ([`groups_side_by_side_keep_to_what_they_hold`]).
+            for e in layout.edges.iter().filter(|e| !(k == FIVE_GROUPS && e.from == "O1")) {
                 let ends: Vec<String> = nodes_of(&e.from).into_iter().chain(nodes_of(&e.to)).collect();
                 for sub in layout.subgraphs.iter().filter(|s| !s.nodes.iter().any(|n| ends.contains(n))) {
                     let frame = [sub.x + 1.0, sub.y + 1.0, sub.x + sub.width - 1.0, sub.y + sub.height - 1.0];
@@ -2264,6 +2746,62 @@ mod tests {
                 y - t.height / 2.0 >= f[1] && y + t.height / 2.0 <= f[3] && x - t.width / 2.0 >= f[0] && x + t.width / 2.0 <= f[2],
                 "its label inside"
             );
+        }
+    }
+
+    /// Where across an arrow runs furthest down (or along a horizontal flow's x, its y), and how far.
+    fn longest_down(points: &[(f32, f32)]) -> (f32, f32) {
+        let mut runs: Vec<(f32, f32)> = Vec::new();
+        for w in points.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            if (p.0 - q.0).abs() < 0.5 {
+                match runs.iter_mut().find(|r| (r.0 - p.0).abs() < 0.5) {
+                    Some(r) => r.1 += (q.1 - p.1).abs(),
+                    None => runs.push((p.0, (q.1 - p.1).abs())),
+                }
+            }
+        }
+        runs.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0.0, 0.0))
+    }
+
+    #[test]
+    fn groups_side_by_side_keep_to_what_they_hold() {
+        let (layout, ours) = laid(SAMPLES[FIVE_GROUPS]);
+        assert!(ours);
+        // Each group's nodes spread across the drawing made it wider than all of them in one row.
+        let row: f32 = layout.nodes.values().filter(|n| n.anchor_subgraph.is_none()).map(|n| n.width).sum();
+        assert!(layout.width < row * 0.75, "{} wide, the nodes in a row {row}", layout.width);
+        // A chain inside a group runs straight, the arrows leaving it bending in the gaps instead.
+        for (from, to) in [("SD", "ST"), ("IG", "MB"), ("F4", "FH"), ("FH", "FG")] {
+            let e = layout.edges.iter().find(|e| e.from == from && e.to == to).unwrap();
+            assert_eq!(bends(&e.points), 0, "{from} -> {to}: {:?}", e.points);
+        }
+        // No arrow runs round the outside of the frames.
+        let frames = &layout.subgraphs;
+        let left = frames.iter().map(|f| f.x).fold(f32::MAX, f32::min);
+        let right = frames.iter().map(|f| f.x + f.width).fold(f32::MIN, f32::max);
+        for e in &layout.edges {
+            assert!(e.points.iter().all(|p| p.0 > left && p.0 < right), "{} -> {} goes round: {:?}", e.from, e.to, e.points);
+        }
+        // An arrow to a group past another as tall as the drawing crosses it straight across.
+        let office = frames.iter().find(|f| f.label == "본사 화면").unwrap();
+        let e = layout.edges.iter().find(|e| e.from == "O1" && e.to == "OR").unwrap();
+        for w in e.points.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            let inside = p.0.max(q.0) > office.x
+                && p.0.min(q.0) < office.x + office.width
+                && p.1.max(q.1) > office.y
+                && p.1.min(q.1) < office.y + office.height;
+            assert!(!inside || (p.1 - q.1).abs() < 0.5, "O1 -> OR runs along inside 본사 화면: {:?}", e.points);
+        }
+        // A long arrow from one group to the next runs down the gap between them.
+        let frame = |label: &str| frames.iter().find(|f| f.label == label).map(|f| (f.x, f.x + f.width)).unwrap();
+        let (main, server) = (frame("매장 DB"), frame("배송 서버"));
+        let (from_left, to_right) = if main.0 < server.0 { (main.1, server.0) } else { (server.1, main.0) };
+        for from in ["MN", "OR"] {
+            let e = layout.edges.iter().find(|e| e.from == from && e.to == "S3").unwrap();
+            let (x, _) = longest_down(&e.points);
+            assert!(x > from_left && x < to_right, "{from} -> S3 down at {x} outside the gap {from_left}..{to_right}: {:?}", e.points);
         }
     }
 

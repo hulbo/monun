@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use mermaid_rs_renderer::{DiagramKind, RenderOptions, Theme};
 
 mod layered;
+mod separation;
 mod sequence;
 use resvg::{tiny_skia, usvg};
 
