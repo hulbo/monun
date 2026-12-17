@@ -25,8 +25,11 @@ pub(super) enum Op {
 
 /// The most pages one document prints.
 const MAX_PAGES: usize = 2000;
-const BODY: f32 = 10.5;
-const CODE: f32 = 9.0;
+/// Points on paper per pixel of the document view at 100%: a page shows the document as the view
+/// does, smaller (its 15-pixel text at 9 points), so a page holds as much as a screen and more.
+const VIEW_PT: f32 = 0.6;
+const BODY: f32 = 9.0;
+const CODE: f32 = 8.0;
 const LEADING: f32 = 1.45;
 const INK: Rgb = [0x1F, 0x1F, 0x1F];
 const DIM: Rgb = [0x60, 0x60, 0x60];
@@ -145,21 +148,22 @@ impl Flow<'_> {
     fn block(&mut self, b: &Block, indent: f32, color: Rgb) {
         match b {
             Block::Heading { level, text, .. } => {
+                // The view's 28, 22, 18.5, 16.5 and 15 pixels.
                 let size = match level {
-                    1 => 20.0,
-                    2 => 16.0,
-                    3 => 13.5,
-                    4 => 12.0,
-                    _ => 11.0,
+                    1 => 17.0,
+                    2 => 13.5,
+                    3 => 11.0,
+                    4 => 10.0,
+                    _ => 9.0,
                 };
-                self.gap(if *level <= 2 { 10.0 } else { 6.0 });
+                self.gap(if *level <= 2 { 8.0 } else { 5.0 });
                 // A heading keeps the first lines of what follows it on its page.
                 self.need(size * LEADING + BODY * LEADING * 2.0);
                 self.paragraph(text, indent, size, true, color);
                 if *level <= 2 {
                     let y = self.y + 1.0;
                     self.push(Op::Line { x0: self.left + indent, y0: y, x1: self.left + self.width, y1: y, width: 0.6, color: RULE });
-                    self.y += 4.0;
+                    self.y += 3.0;
                 }
                 self.y += 2.0;
             }
@@ -171,7 +175,7 @@ impl Flow<'_> {
             }
             Block::Paragraph { text, .. } => {
                 self.paragraph(text, indent, BODY, false, color);
-                self.y += 4.0;
+                self.y += 3.5;
             }
             Block::List { start, items, .. } => {
                 for (i, item) in items.iter().enumerate() {
@@ -182,28 +186,28 @@ impl Flow<'_> {
             Block::Quote { blocks, .. } => {
                 let (page, top) = (self.pages.len(), self.y);
                 for b in blocks {
-                    self.block(b, indent + 14.0, DIM);
+                    self.block(b, indent + 12.0, DIM);
                 }
                 self.bar(page, top, self.left + indent + 3.0);
                 self.y += 2.0;
             }
             Block::Code { lang, text, .. } => {
                 if lang == "mermaid" && self.diagram(text, indent) {
-                    self.y += 6.0;
+                    self.y += 5.0;
                 } else {
                     self.code(text, indent, true, monun_markdown::code::lang_of(lang));
-                    self.y += 6.0;
+                    self.y += 5.0;
                 }
             }
             Block::Table { align, head, rows, .. } => {
                 self.table(align, head, rows, indent);
-                self.y += 6.0;
+                self.y += 5.0;
             }
             Block::Rule { .. } => {
-                self.need(10.0);
-                let y = self.y + 5.0;
+                self.need(8.0);
+                let y = self.y + 4.0;
                 self.push(Op::Line { x0: self.left + indent, y0: y, x1: self.left + self.width, y1: y, width: 0.8, color: RULE });
-                self.y += 10.0;
+                self.y += 8.0;
             }
         }
     }
@@ -335,25 +339,25 @@ impl Flow<'_> {
     }
 
     fn item(&mut self, item: &Item, number: Option<u64>, indent: f32, color: Rgb) {
-        let inner = indent + 18.0;
+        let inner = indent + 16.0;
         self.need(BODY * LEADING);
         let base = self.y + BODY * 1.05;
         let x = self.left + indent;
         match (item.task, number) {
             (Some(task), _) => {
-                let (s, top) = (7.5, base - 7.0);
+                let (s, top) = (6.5, base - 6.1);
                 self.push(Op::Frame { x: x + 2.0, y: top, w: s, h: s, color: DIM });
                 if task.done {
-                    self.push(Op::Line { x0: x + 3.5, y0: top + 3.8, x1: x + 5.5, y1: top + 6.0, width: 1.1, color: INK });
-                    self.push(Op::Line { x0: x + 5.5, y0: top + 6.0, x1: x + 8.8, y1: top + 1.4, width: 1.1, color: INK });
+                    self.push(Op::Line { x0: x + 3.3, y0: top + 3.3, x1: x + 5.0, y1: top + 5.2, width: 1.0, color: INK });
+                    self.push(Op::Line { x0: x + 5.0, y0: top + 5.2, x1: x + 7.9, y1: top + 1.2, width: 1.0, color: INK });
                 }
             }
             (None, Some(n)) => {
                 let label = format!("{n}.");
                 let w = text_width(Font::Helvetica, BODY, &label);
-                self.push(Op::Text { x: x + 14.0 - w, y: base, size: BODY, font: Font::Helvetica, color, text: label });
+                self.push(Op::Text { x: x + 12.5 - w, y: base, size: BODY, font: Font::Helvetica, color, text: label });
             }
-            (None, None) => self.push(Op::Text { x: x + 4.0, y: base, size: BODY, font: Font::Helvetica, color, text: "•".into() }),
+            (None, None) => self.push(Op::Text { x: x + 3.5, y: base, size: BODY, font: Font::Helvetica, color, text: "•".into() }),
         }
         for b in &item.blocks {
             self.block(b, inner, color);
@@ -378,7 +382,7 @@ impl Flow<'_> {
     /// screen, in the light theme's colours); `shade` puts it on a grey band (a code block in a
     /// document, not a SQL or text file's own text).
     fn code(&mut self, text: &str, indent: f32, shade: bool, lang: Lang) {
-        let max = (self.width - indent - 12.0).max(24.0);
+        let max = (self.width - indent - 10.0).max(24.0);
         let lead = CODE * 1.35;
         let text = text.trim_end_matches('\n');
         let spans = monun_markdown::code::highlight(text, lang);
@@ -387,7 +391,7 @@ impl Flow<'_> {
             if shade {
                 self.push(Op::Fill { x: self.left + indent, y: self.y, w: self.width - indent, h: lead, color: SHADE });
             }
-            let mut x = self.left + indent + 6.0;
+            let mut x = self.left + indent + 5.0;
             for (run, color) in row {
                 let w = text_width(Font::Courier, CODE, &run);
                 self.push(Op::Text { x, y: self.y + CODE * 1.0, size: CODE, font: Font::Courier, color, text: run });
@@ -402,9 +406,9 @@ impl Flow<'_> {
     fn diagram(&mut self, source: &str, indent: f32) -> bool {
         let draw = |scale| monun_markdown::diagram::render(source, monun_markdown::diagram::Options { dark: false, scale });
         let Ok(image) = draw(2.0) else { return false };
-        // An SVG unit is about 0.75 points. With Fit Width the diagram is centred, never grown to
-        // the page: a narrow flowchart as wide as the page would print huge.
-        let natural = (image.size.0 * 0.75, image.size.1 * 0.75);
+        // An SVG unit is a pixel of the view. With Fit Width the diagram is centred, never grown
+        // to the page: a narrow flowchart as wide as the page would print huge.
+        let natural = (image.size.0 * VIEW_PT, image.size.1 * VIEW_PT);
         let rgba = unpremultiply(image.rgba);
         self.place(Arc::new(rgba), [image.width, image.height], natural, indent, self.fit);
         true
@@ -431,7 +435,8 @@ impl Flow<'_> {
             self.lines(vec![piece], indent);
             return;
         };
-        let natural = (image.anchor.width.max(1.0) * 0.75, image.anchor.height.max(1.0) * 0.75);
+        // As the view shows it, its pixels at the text's scale.
+        let natural = (image.anchor.width.max(1.0) * VIEW_PT, image.anchor.height.max(1.0) * VIEW_PT);
         let Some((rgba, w, h)) = super::objects::decode_image(&image.data, 1600, 1600) else { return };
         self.place(Arc::new(rgba), [w, h], natural, indent, false);
     }
@@ -461,7 +466,7 @@ impl Flow<'_> {
         if cols == 0 {
             return;
         }
-        let pad = 4.0;
+        let pad = 3.5;
         let cells = |row: &[Vec<Span>], bold: bool| -> Vec<Vec<Piece>> {
             (0..cols).map(|c| row.get(c).map(|spans| self.pieces(spans, BODY, bold, INK)).unwrap_or_default()).collect()
         };
@@ -533,7 +538,11 @@ impl Flow<'_> {
             }
             flow.y = bottom;
         };
-        draw_row(self, lay_out(&head_cells), true);
+        let head_row = lay_out(&head_cells);
+        // The header row keeps its first row on its page, never left alone at a page's foot.
+        let first = body.first().map_or(0.0, |row| lay_out(row).1);
+        self.need(head_row.1 + first);
+        draw_row(self, head_row, true);
         for row in &body {
             let row = lay_out(row);
             let page = self.pages.len();

@@ -686,6 +686,52 @@ fn a_web_page_of_all_sheets_has_a_menu_of_their_names() {
 }
 
 #[test]
+fn a_markdown_file_prints_small_on_the_default_paper_with_narrow_margins() {
+    let dir = temp_dir("paper");
+    let path = dir.join("메모.md");
+    std::fs::write(&path, "# Plan\n\nSome text to print.\n").unwrap();
+    let mut s = Session::new();
+    s.prefs.default_paper = "A4".into();
+    s.execute("file.open", json!({"path": path.to_str().unwrap()})).unwrap();
+    let print = |s: &Session| s.active().unwrap().wb.sheet(0).unwrap().print.clone();
+    // A text file has no paper of its own: the default paper, with a document's narrow margins.
+    assert_eq!((print(&s).paper.as_str(), print(&s).margins), ("A4", monun_engine::model::DOCUMENT_MARGINS));
+    let (pdf, pages) = pdf_of(&mut s, json!({}));
+    assert_eq!(pages, 1);
+    assert!(contains(&pdf, "/MediaBox [0 0 595"), "on A4");
+    assert!(contains(&pdf, " 9 Tf\n"), "its text at 9 points");
+    assert!(contains(&pdf, " 17 Tf\n"), "its title at 17");
+    // Page Setup stays when the file is read again.
+    s.execute("pageLayout.margins", json!({"preset": "wide"})).unwrap();
+    let wide = print(&s).margins;
+    assert_ne!(wide, monun_engine::model::DOCUMENT_MARGINS);
+    s.execute("file.reload", json!({})).unwrap();
+    assert_eq!(print(&s).margins, wide);
+    // A new Markdown file and a document tab in a workbook print so too.
+    s.new_markdown("Doc");
+    assert_eq!((print(&s).paper.as_str(), print(&s).margins), ("A4", monun_engine::model::DOCUMENT_MARGINS));
+    s.new_workbook();
+    s.execute("doc.insert", json!({"name": "Notes", "text": "x"})).unwrap();
+    let tab = s.active().unwrap().wb.sheet(1).unwrap().print.clone();
+    assert_eq!((tab.paper.as_str(), tab.margins), ("A4", monun_engine::model::DOCUMENT_MARGINS));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tables_header_row_never_stays_alone_at_a_pages_foot() {
+    // However far down the page the table starts, its header goes with its one row: printed once.
+    for lines in 0..60 {
+        let mut s = session();
+        let mut text: String = (0..lines).map(|i| format!("Line {i}\n\n")).collect();
+        text.push_str("| Head | Other |\n|---|---|\n| a | b |\n");
+        s.execute("doc.insert", json!({"name": "Notes", "text": text})).unwrap();
+        let (pdf, _) = pdf_of(&mut s, json!({}));
+        let heads = pdf.windows(b"(Head)".len()).filter(|w| *w == b"(Head)").count();
+        assert_eq!(heads, 1, "after {lines} lines");
+    }
+}
+
+#[test]
 fn fit_width_widens_a_document_table_on_paper() {
     let mut s = session();
     s.execute("doc.insert", json!({"name": "Notes", "text": "| A | B |\n|---|---|\n| 1 | 2 |\n"})).unwrap();

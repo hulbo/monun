@@ -111,6 +111,18 @@ fn is_json_workbook(name: &str, bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes).is_ok_and(|o| o.contains_key("sheets"))
 }
 
+/// Whether [`open_bytes`] reads the file as text (Markdown, SQL, a source file, JSON that isn't a
+/// workbook): one document tab with no paper of its own, unlike a workbook's sheets.
+pub(crate) fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
+    let text = match FileKind::from_path(name) {
+        Some(FileKind::Markdown | FileKind::Text) => true,
+        Some(FileKind::Json) => !is_json_workbook(name, bytes),
+        _ => false,
+    };
+    // Bytes that say they are a workbook are read as one, whatever the name.
+    text && matches!(monun_xlsx::sniff(bytes), monun_xlsx::Format::Csv | monun_xlsx::Format::Unknown)
+}
+
 /// [`open_bytes_with_password`], and with `csv_as_text` a CSV/TSV/TXT file keeps every field as
 /// the text it holds, with no number, date or boolean conversion (identifiers such as GTINs, SKUs
 /// and ZIP codes survive). It does not apply to other formats.

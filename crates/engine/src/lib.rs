@@ -696,12 +696,17 @@ impl Session {
                 Arc::make_mut(sheet).default_col_width = width;
             }
         }
+        self.default_paper(&mut wb);
+        self.add_document(DocState::new(wb, None, format!("Book{n}"), Trust::Local))
+    }
+    /// Puts every sheet of `wb` on the default paper ([`Prefs::paper`]): a new workbook's, and a
+    /// text file's, which has no paper of its own.
+    pub(crate) fn default_paper(&self, wb: &mut Workbook) {
         if let Some(paper) = self.prefs.paper() {
             for sheet in &mut wb.sheets {
                 Arc::make_mut(sheet).print.paper = paper.clone();
             }
         }
-        self.add_document(DocState::new(wb, None, format!("Book{n}"), Trust::Local))
     }
     /// A new empty Markdown file titled `{prefix}N.md` (`Doc1.md`), one document tab, saved as
     /// .md: what a `.md` file opened is, before it has a file.
@@ -733,11 +738,12 @@ impl Session {
         let ext = kind.extension();
         let n = (1..).find(|n| !self.docs.iter().any(|d| d.title == format!("{prefix}{n}.{ext}") && d.path.is_none())).unwrap_or(1);
         let title = format!("{prefix}{n}.{ext}");
-        let wb = match kind {
+        let mut wb = match kind {
             docs::TextKind::Word => docs::word_workbook(&title),
             docs::TextKind::Hwp => docs::hwp_workbook(&title),
             _ => docs::markdown_workbook(&title, text.as_bytes()),
         };
+        self.default_paper(&mut wb);
         self.add_document(DocState::new(wb, None, title, Trust::Local))
     }
     /// A new text file called `name` (`Main.java`, `application.yml`), holding `text`: what a file
@@ -762,11 +768,12 @@ impl Session {
             .map(|n| if n == 1 { name.to_string() } else { format!("{stem} ({n}){ext}") })
             .find(|t| !taken(t))
             .unwrap_or_else(|| name.to_string());
-        let wb = match kind {
+        let mut wb = match kind {
             docs::TextKind::Word => docs::word_workbook(&title),
             docs::TextKind::Hwp => docs::hwp_workbook(&title),
             _ => docs::markdown_workbook(&title, text.as_bytes()),
         };
+        self.default_paper(&mut wb);
         Ok(self.add_document(DocState::new(wb, None, title, Trust::Local)))
     }
 

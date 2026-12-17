@@ -111,6 +111,10 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     );
     let encrypted = !word && !hwp && monun_xlsx::sniff(&bytes) == monun_xlsx::Format::Encrypted;
     let (mut wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
+    // A text file has no paper of its own: it prints on the default paper.
+    if crate::io::opens_as_text(&name, &bytes) {
+        s.default_paper(&mut wb);
+    }
     wb.source_dir = str_param(p, "path").and_then(crate::io::source_dir);
     // What `CELL("filename")` reports (#1489). A workbook opened from bytes knows its name but
     // never a folder, so it reports `[name]Sheet` with none; an import reports the file it came
@@ -246,9 +250,10 @@ fn reload(s: &mut Session, p: &Json) -> Result<Json> {
     let path = d.path.clone().ok_or_else(|| bad("file.reload", "the file has not been saved yet"))?;
     let bytes = crate::io::read_file(&path)?;
     let (mut wb, _) = crate::io::open_bytes(&path, &bytes)?;
-    // How it shows stays: its mode, Fit Width and zoom.
+    // How it shows and prints stays: its mode, Fit Width, zoom and Page Setup.
     if let (Some(old), Some(new)) = (d.wb.sheet(0), wb.sheet_mut(0)) {
         new.zoom = old.zoom;
+        new.print = old.print.clone();
         if let (Some(was), Some(now)) = (old.document.as_ref(), new.document.as_mut()) {
             now.mode = was.mode;
             now.fit_width = was.fit_width;

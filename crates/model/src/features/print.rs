@@ -117,7 +117,15 @@ impl PrintSettings {
     pub fn has_header_footer(&self) -> bool {
         [&self.header, &self.footer, &self.first_header, &self.first_footer, &self.even_header, &self.even_footer].iter().any(|t| !t.is_empty())
     }
+    /// A document tab's: narrow margins, half an inch all round (Word's Narrow), so a page holds
+    /// more of its text.
+    pub fn document() -> Self {
+        PrintSettings { margins: DOCUMENT_MARGINS, ..PrintSettings::default() }
+    }
 }
+
+/// A document tab's margins in inches: left, right, top, bottom, header, footer.
+pub const DOCUMENT_MARGINS: [f32; 6] = [0.5, 0.5, 0.5, 0.5, 0.3, 0.3];
 
 impl Default for PrintSettings {
     fn default() -> Self {

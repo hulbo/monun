@@ -259,7 +259,7 @@ impl Sheet {
 
     /// A document tab named `name` holding `text`.
     pub fn new_document(name: impl Into<String>, text: impl Into<String>) -> Sheet {
-        Sheet { document: Some(Document { text: text.into(), ..Document::default() }), ..Sheet::new(name) }
+        Sheet { document: Some(Document { text: text.into(), ..Document::default() }), print: PrintSettings::document(), ..Sheet::new(name) }
     }
 
     /// Whether this is a document tab rather than a worksheet.
