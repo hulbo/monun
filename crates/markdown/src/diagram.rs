@@ -92,6 +92,7 @@ fn draw(source: &str, options: &RenderOptions) -> Result<String, mermaid_rs_rend
     let (layout, config, kind) = laid_out(source, options)?;
     let svg = cylinders(&mermaid_rs_renderer::render_svg(&layout, &options.theme, &config));
     let svg = if matches!(kind, DiagramKind::Flowchart | DiagramKind::Er | DiagramKind::State) { without_label_borders(&svg) } else { svg };
+    let svg = if kind == DiagramKind::Sequence { sequence::rect_fills(&svg) } else { svg };
     Ok(styled_text(&svg))
 }
 
@@ -151,8 +152,9 @@ fn laid_out(
         layered::relayout(&graph, &mut layout);
     }
     if graph.kind == DiagramKind::Sequence {
-        // Rows and frames opened up where they met.
-        sequence::tidy(source, &graph, &mut layout, options.theme.font_size);
+        // Rows closed up where the renderer left room for nothing, opened up where they met.
+        let dark = luminance(&options.theme.background).is_some_and(|l| l < 0.3);
+        sequence::tidy(source, &graph, &mut layout, options.theme.font_size, dark);
     }
     if graph.kind == DiagramKind::Kanban {
         kanban(&mut layout);

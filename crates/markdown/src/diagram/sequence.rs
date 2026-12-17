@@ -3,14 +3,19 @@
 //! - it counted a note written just before a frame (`Note …` then `opt …`) into the frame, whose
 //!   top then rose to its parent's, the two titles over each other;
 //! - it left a frame's title over a tall label of the frame's first message;
-//! - it let an arrow to its own lane run into the next row (its number over the return arrow).
+//! - it let an arrow to its own lane run into the next row (its number over the return arrow);
+//! - it kept a label's height above every arrow, but an arrow to its own lane has its label beside
+//!   the loop: a tall one left that much empty above it;
+//! - it drew `rect rgb(…)` as a frame tagged "rect" with the colour as its condition, where
+//!   Mermaid fills its rows' background with the colour.
 //!
-//! Here the drawing is opened up wherever two things meet (all below moved down), and each frame's
-//! top and bottom are set round what the source puts in it.
+//! Here the drawing is closed up where the renderer left more than a line between two rows, opened
+//! up wherever two things meet (all below moved down), and each frame's top and bottom are set
+//! round what the source puts in it; a `rect` becomes a coloured box behind it.
 
 use mermaid_rs_renderer::Layout;
-use mermaid_rs_renderer::ir::{Graph, SequenceFrame};
-use mermaid_rs_renderer::layout::{DiagramData, SequenceData};
+use mermaid_rs_renderer::ir::{Graph, SequenceFrame, SequenceFrameKind};
+use mermaid_rs_renderer::layout::{DiagramData, SequenceBoxLayout, SequenceData};
 
 /// Between two things that would otherwise meet.
 const GAP: f32 = 6.0;
@@ -20,6 +25,13 @@ const TITLE_GAP: f32 = 4.0;
 const FOOT_GAP: f32 = 16.0;
 /// Round a label's text, as the renderer draws its background.
 const LABEL_PAD: f32 = 3.0;
+/// The most room between a row and those above it, in lines (of the font's size): a little more
+/// than the renderer's between two arrows with a line of label each.
+const ROW_ROOM: f32 = 1.0;
+/// A `rect`'s colour in the dark theme: a tint of it, as its colours are written for a light page.
+const DARK_TINT: f32 = 0.18;
+/// What a `rect`'s box is filled with until [`rect_fills`] writes its colour.
+const RECT_MARK: &str = "monun-rect";
 
 /// A box on the drawing: left, top, right, bottom.
 type Rect = [f32; 4];
@@ -113,16 +125,30 @@ fn note_places(source: &str, graph: &Graph) -> Option<Vec<NotePlace>> {
     )
 }
 
-/// Gives the rows and frames of a laid-out sequence diagram the room they need.
-pub(super) fn tidy(source: &str, graph: &Graph, layout: &mut Layout, font_size: f32) {
+/// Gives the rows and frames of a laid-out sequence diagram the room they need, and its `rect`s
+/// their colour behind it (a tint of it in the `dark` theme).
+pub(super) fn tidy(source: &str, graph: &Graph, layout: &mut Layout, font_size: f32, dark: bool) {
     if !matches!(layout.diagram, DiagramData::Sequence(_)) {
         return;
     }
     let places = note_places(source, graph).unwrap_or_else(|| vec![NotePlace::default(); graph.sequence_notes.len()]);
     let badge = (font_size * 0.45).max(6.0);
+    let frames = frame_order(graph, layout);
+    // Closed up only where the frames are fitted after, which gives their titles room again.
+    if frames.is_some() {
+        close_rows(layout, badge, font_size);
+    }
     open_rows(layout, badge, font_size);
-    // The renderer's frames, as it lists them (by first message, the outer first), each with the
-    // source's frame it draws.
+    if let Some(frames) = frames {
+        fit_frames(graph, &places, &frames, layout, badge, font_size);
+    }
+    clear_feet(layout, badge, font_size);
+    rect_boxes(layout, dark);
+}
+
+/// The source's frame each of the renderer's draws, as it lists them (by first message, the outer
+/// first); `None` when they don't match.
+fn frame_order(graph: &Graph, layout: &Layout) -> Option<Vec<usize>> {
     let mut frames: Vec<usize> = (0..graph.sequence_frames.len()).collect();
     frames.sort_by(|&a, &b| {
         let (fa, fb) = (graph.sequence_frames.get(a), graph.sequence_frames.get(b));
@@ -134,20 +160,123 @@ pub(super) fn tidy(source: &str, graph: &Graph, layout: &mut Layout, font_size: 
         DiagramData::Sequence(seq) => seq.frames.len(),
         _ => 0,
     };
-    if drawn != frames.len() {
-        return;
-    }
-    // The innermost first, so a frame holding another sets its top above the other's title.
-    let mut by_size: Vec<usize> = (0..frames.len()).collect();
-    let span = |d: usize| frames.get(d).and_then(|&f| graph.sequence_frames.get(f)).map_or(0, |f| f.end_idx - f.start_idx);
-    by_size.sort_by_key(|&d| (span(d), std::cmp::Reverse(d)));
-    for d in by_size {
+    (drawn == frames.len()).then_some(frames)
+}
+
+/// Each frame (the renderer's `d`th drawing the source's `frames[d]`) round what is in it.
+fn fit_frames(graph: &Graph, places: &[NotePlace], frames: &[usize], layout: &mut Layout, badge: f32, font_size: f32) {
+    // The innermost first, so a frame holding another sets its top above the other's title; of two
+    // one after the other, the earlier, so the later clears the earlier's bottom as it ends up.
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    let ends = |d: usize| frames.get(d).and_then(|&f| graph.sequence_frames.get(f)).map_or((0, 0), |f| (f.end_idx, f.start_idx));
+    order.sort_by_key(|&d| {
+        let (end, start) = ends(d);
+        (end, std::cmp::Reverse(start), std::cmp::Reverse(d))
+    });
+    for d in order {
         if let Some(frame) = frames.get(d).and_then(|&f| graph.sequence_frames.get(f)) {
             let source_index = frames.get(d).copied().unwrap_or(0);
-            fit_frame(layout, graph, &places, &frames, d, frame, source_index, badge, font_size);
+            fit_frame(layout, graph, places, frames, d, frame, source_index, badge, font_size);
         }
     }
-    clear_feet(layout, badge, font_size);
+}
+
+/// The bottom of the participants' boxes at the head (0 with none).
+fn heads(layout: &Layout) -> f32 {
+    layout.nodes.values().map(|n| n.y + n.height).fold(0.0, f32::max)
+}
+
+/// Moves each row up to [`ROW_ROOM`] below everything above it (the participants' boxes for the
+/// first) where the renderer left more; frames get their titles' room back as they are fitted.
+fn close_rows(layout: &mut Layout, badge: f32, font_size: f32) {
+    let room = font_size * ROW_ROOM;
+    let rows = rows(layout);
+    let mut above = heads(layout);
+    for (k, &row) in rows.iter().enumerate() {
+        let here = row_boxes(layout, row, badge, font_size);
+        if here.is_empty() {
+            continue;
+        }
+        let excess = top(&here) - (above + room);
+        if excess > 0.5 {
+            shift_rows(layout, k, top(&here) - 0.5, -excess);
+        }
+        above = above.max(bottom(&row_boxes(layout, row, badge, font_size)));
+    }
+}
+
+/// Each `rect` frame (fitted round its rows like the others) as a box of its colour behind the
+/// drawing, with no line round it, tag or condition: Mermaid's highlight of those rows.
+fn rect_boxes(layout: &mut Layout, dark: bool) {
+    let DiagramData::Sequence(seq) = &mut layout.diagram else { return };
+    let (rects, frames): (Vec<_>, Vec<_>) = std::mem::take(&mut seq.frames).into_iter().partition(|f| f.kind == SequenceFrameKind::Rect);
+    seq.frames = frames;
+    let fills = rects.into_iter().map(|f| {
+        // The colour is its condition, which the renderer wrapped in brackets and maybe over lines.
+        let written = f.section_labels.first().map(|l| l.text.lines.join(" ")).unwrap_or_default();
+        let written = written.trim().trim_start_matches('[').trim_end_matches(']');
+        let ([r, g, b], alpha) = crate::html::css_color(written).map_or(([0x94, 0xA3, 0xB8], 0.15), |rgb| (rgb, css_alpha(written)));
+        let alpha = if dark { alpha * DARK_TINT } else { alpha };
+        SequenceBoxLayout {
+            x: f.x,
+            y: f.y,
+            width: f.width,
+            height: f.height,
+            label: None,
+            color: Some(format!("{RECT_MARK}#{r:02x}{g:02x}{b:02x}/{alpha:.3}")),
+        }
+    });
+    // Behind the participants' own boxes, whose lines then show over it.
+    let own = std::mem::take(&mut seq.boxes);
+    seq.boxes = fills.chain(own).collect();
+}
+
+/// A CSS colour's alpha, 0 to 1: `rgba(…, 0.5)`, `rgb(… / 50%)`, `#rrggbbaa`, `#rgba`; 1 when it
+/// has none.
+fn css_alpha(color: &str) -> f32 {
+    let v = color.trim().to_ascii_lowercase();
+    let number = |a: &str| match a.trim().strip_suffix('%') {
+        Some(pc) => pc.trim().parse::<f32>().ok().map(|p| p / 100.0),
+        None => a.trim().parse::<f32>().ok(),
+    };
+    let alpha = if let Some(hex) = v.strip_prefix('#') {
+        let digits = |r: std::ops::Range<usize>| hex.get(r).and_then(|d| u8::from_str_radix(d, 16).ok()).map(f32::from);
+        match hex.len() {
+            4 => digits(3..4).map(|d| d / 15.0),
+            8 => digits(6..8).map(|d| d / 255.0),
+            _ => None,
+        }
+    } else {
+        let args = v.split_once('(').and_then(|(_, a)| a.strip_suffix(')')).unwrap_or_default();
+        match args.split_once('/') {
+            Some((_, a)) => number(a),
+            None => args.split(',').nth(3).and_then(number),
+        }
+    };
+    alpha.filter(|a| a.is_finite()).map_or(1.0, |a| a.clamp(0.0, 1.0))
+}
+
+/// The SVG with each `rect`'s box ([`rect_boxes`]) filled with its colour and no line round it (the
+/// renderer gave a participants' box a faint fill and a border).
+pub(super) fn rect_fills(svg: &str) -> String {
+    let key = format!("fill=\"{RECT_MARK}");
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(at) = rest.find(&key) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let value = from.get(key.len()..).unwrap_or_default();
+        let (Some(quote), Some(end)) = (value.find('"'), from.find("/>")) else {
+            out.push_str(from);
+            return out;
+        };
+        let fill = value.get(..quote).unwrap_or_default();
+        let (color, alpha) = fill.split_once('/').unwrap_or((fill, "1"));
+        out.push_str(&format!("fill=\"{color}\" fill-opacity=\"{alpha}\" stroke=\"none\"/>"));
+        rest = from.get(end + 2..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The participants' boxes at the foot below everything (an arrow to its own lane last of all
@@ -285,8 +414,9 @@ fn first_row(layout: &Layout, wanted: impl Fn(Row, usize) -> bool) -> usize {
 }
 
 /// Sets frame `d` (the renderer's `d`th, drawing the source's `frame`) round what is in it: its
-/// title just above the first of it, clear of what comes before; its sections' titles clear of
-/// their messages; its bottom just below the last of it.
+/// title just above the first of it, clear of what comes before (the participants' boxes too); its
+/// sections' titles clear of their messages; its bottom just below the last of it, and what comes
+/// after clear of that. A `rect` has no title: as much room above what is in it as below.
 #[allow(clippy::too_many_arguments)]
 fn fit_frame(
     layout: &mut Layout,
@@ -300,6 +430,10 @@ fn fit_frame(
     font_size: f32,
 ) {
     let (start, end) = (frame.start_idx, frame.end_idx);
+    let rect = frame.kind == SequenceFrameKind::Rect;
+    // Round what is in it, and between it and what is outside it.
+    let pad = (font_size * 0.85).max(12.0);
+    let clear = (font_size * 0.6).max(GAP);
     let inside_note = |j: usize, index: usize| {
         let place = places.get(j);
         (index > start && index < end)
@@ -356,13 +490,14 @@ fn fit_frame(
         }
     }
     before.extend(earlier.iter().filter_map(|&e| frame_rect(layout, e)));
+    before.extend(layout.nodes.values().map(|n| [n.x, n.y, n.x + n.width, n.y + n.height]));
     before.retain(|b| meet_across(b, &here));
     let first = content(layout, start, end, true);
     if first.is_empty() {
         return;
     }
     // A condition taller than the tag (wrapped) hung above the frame's top: below it now.
-    let conditioned = frame.sections.first().is_some_and(|s| s.label.is_some());
+    let conditioned = !rect && frame.sections.first().is_some_and(|s| s.label.is_some());
     if conditioned
         && let DiagramData::Sequence(seq) = &mut layout.diagram
         && let Some(f) = seq.frames.get_mut(d)
@@ -370,9 +505,9 @@ fn fit_frame(
     {
         label.y = label.y.max(f.y + label.text.height / 2.0 + 2.0);
     }
-    let title = title_height(layout, d, conditioned);
+    let title = if rect { pad - TITLE_GAP } else { title_height(layout, d, conditioned) };
     let mut want = top(&first) - title - TITLE_GAP;
-    let floor = if before.is_empty() { f32::MIN } else { bottom(&before) + GAP };
+    let floor = if before.is_empty() { f32::MIN } else { bottom(&before) + clear };
     if want < floor {
         let from = first_row(layout, |row, index| match row {
             Row::Message(i) => i >= start,
@@ -417,44 +552,26 @@ fn fit_frame(
             }
         }
     }
-    // The bottom just below the last of it; a note written after it below that.
+    // The bottom just below the last of it.
     let all = content(layout, start, end, true);
     widen(layout, d, &all, conditioned);
-    let pad = (font_size * 0.85).max(12.0);
-    let old_bottom = frame_rect(layout, d).map_or(f32::MIN, |r| r[3]);
-    let new_bottom = bottom(&all) + pad;
-    if !all.is_empty() {
-        // Lower than it was (round a frame inside ending with it): what follows moves down too.
-        if new_bottom > old_bottom {
-            let from = first_row(layout, |row, index| match row {
-                Row::Message(i) => i >= end,
-                Row::Note(j) => index > end || (index == end && !inside_note(j, index)),
-            });
-            push_down(layout, from, bottom(&all) + 0.01, new_bottom - old_bottom);
-        }
-        if let DiagramData::Sequence(seq) = &mut layout.diagram
-            && let Some(f) = seq.frames.get_mut(d)
-        {
-            f.height = new_bottom - f.y;
-        }
+    if !all.is_empty()
+        && let DiagramData::Sequence(seq) = &mut layout.diagram
+        && let Some(f) = seq.frames.get_mut(d)
+    {
+        f.height = bottom(&all) + pad - f.y;
     }
-    let frame_bottom = frame_rect(layout, d).map_or(f32::MIN, |r| r[3]);
-    let after: Vec<Rect> = match &layout.diagram {
-        DiagramData::Sequence(seq) => seq
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(j, n)| n.index == end && places.get(*j).is_some_and(|p| p.follows.contains(&source_index)))
-            .filter_map(|(j, _)| note_box(seq, j))
-            .collect(),
-        _ => Vec::new(),
-    };
-    if !after.is_empty() && top(&after) < frame_bottom + GAP {
-        let from = first_row(layout, |row, index| match row {
-            Row::Message(i) => i >= end,
-            Row::Note(j) => index > end || (index == end && places.get(j).is_some_and(|p| p.follows.contains(&source_index))),
-        });
-        push_down(layout, from, top(&after) - 0.5, frame_bottom + GAP - top(&after));
+    // All that comes after it (a note written just after it too) below its bottom, as its rows
+    // are across the drawing.
+    let Some(here) = frame_rect(layout, d) else { return };
+    let from = first_row(layout, |row, index| match row {
+        Row::Message(i) => i >= end,
+        Row::Note(j) => index > end || (index == end && places.get(j).is_some_and(|p| p.follows.contains(&source_index))),
+    });
+    let after: Vec<Rect> = rows(layout).into_iter().skip(from).flat_map(|row| row_boxes(layout, row, badge, font_size)).collect();
+    if !after.is_empty() && top(&after) < here[3] + clear {
+        // From just below its bottom: it stays (the renderer may have drawn a note after it in it).
+        push_down(layout, from, here[3] + 0.01, here[3] + clear - top(&after));
     }
 }
 
@@ -527,7 +644,14 @@ fn move_top(layout: &mut Layout, d: usize, y: f32, conditioned: bool) {
 /// line); the rest moves if it is below `y0`, and grows if it spans it (a frame, a lifeline, an
 /// activation).
 fn push_down(layout: &mut Layout, from: usize, y0: f32, dy: f32) {
-    if dy <= 0.0 || !dy.is_finite() {
+    if dy > 0.0 {
+        shift_rows(layout, from, y0, dy);
+    }
+}
+
+/// As [`push_down`], `dy` up when it is less than 0: what spans `y0` shrinks (never to nothing).
+fn shift_rows(layout: &mut Layout, from: usize, y0: f32, dy: f32) {
+    if dy == 0.0 || !dy.is_finite() {
         return;
     }
     let shift = |y: &mut f32| {
@@ -574,7 +698,7 @@ fn push_down(layout: &mut Layout, from: usize, y0: f32, dy: f32) {
                 f.label_box.1 += dy;
                 f.label.y += dy;
             } else if f.y + f.height >= y0 {
-                f.height += dy;
+                f.height = (f.height + dy).max(1.0);
             }
             for l in &mut f.section_labels {
                 shift(&mut l.y);
@@ -592,14 +716,14 @@ fn push_down(layout: &mut Layout, from: usize, y0: f32, dy: f32) {
             if a.y >= y0 {
                 a.y += dy;
             } else if a.y + a.height >= y0 {
-                a.height += dy;
+                a.height = (a.height + dy).max(1.0);
             }
         }
         for b in &mut seq.boxes {
             if b.y >= y0 {
                 b.y += dy;
             } else if b.y + b.height >= y0 {
-                b.height += dy;
+                b.height = (b.height + dy).max(1.0);
             }
         }
         for l in &mut seq.lifelines {
@@ -729,6 +853,89 @@ mod tests {
         let s = seq(&layout);
         let (Some(note), Some(frame)) = (s.notes.first(), s.frames.first()) else { panic!("a note and a frame") };
         assert!(frame.y > note.y + note.height, "the frame below the note before it");
+    }
+
+    /// Two highlighted stretches with an arrow between, arrows to their own lane with tall labels
+    /// in them and a note after the second.
+    const BAKERY: &str = "sequenceDiagram\n    participant 손님\n    participant 빵집\n    participant 농장\n    rect rgb(255, 244, 214)\n    손님->>손님: 장바구니 정리<br/>쿠폰 확인<br/>포장 고르기<br/>배달 시간 정하기\n    손님->>빵집: 주문\n    end\n    빵집->>농장: 밀가루 요청\n    rect rgba(200, 230, 255, 0.6)\n    농장->>농장: 창고 확인<br/>무게 달기<br/>포장하기\n    농장-->>빵집: 밀가루\n    end\n    Note over 빵집: 반죽 시작";
+
+    fn rows_clear(layout: &Layout) {
+        let boxes: Vec<Vec<Rect>> = rows(layout).iter().map(|&r| row_boxes(layout, r, 6.3, 14.0)).collect();
+        for (k, here) in boxes.iter().enumerate() {
+            for a in boxes.iter().take(k).flatten() {
+                for b in here {
+                    assert!(!(meet_across(a, b) && a[3] > b[1] + 0.5), "row {k} {b:?} meets {a:?} above it");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rect_is_its_colour_behind_its_rows() {
+        let (layout, _) = laid(BAKERY);
+        let s = seq(&layout);
+        assert!(s.frames.is_empty(), "no frame, tag or condition for a rect");
+        let colours: Vec<&str> = s.boxes.iter().filter_map(|b| b.color.as_deref()).collect();
+        assert_eq!(colours, ["monun-rect#fff4d6/1.000", "monun-rect#c8e6ff/0.600"]);
+        let [first, second] = [&s.boxes[0], &s.boxes[1]].map(|b| [b.x, b.y, b.x + b.width, b.y + b.height]);
+        // Each round its rows (within the drawing, a point in from its edge), below the participants'
+        // boxes, the note after the second below it.
+        let inside = |b: &Rect, r: &Rect| b[0] <= r[0] + 1.0 && b[1] <= r[1] && r[2] <= b[2] + 1.0 && r[3] <= b[3];
+        for (rect, messages) in [(first, 0..2), (second, 3..5)] {
+            for m in messages {
+                for r in message_boxes(&layout, m, 6.3, 14.0) {
+                    assert!(inside(&rect, &r), "message {m} {r:?} in {rect:?}");
+                }
+            }
+        }
+        assert!(first[1] >= heads(&layout), "below the participants");
+        let note = s.notes.first().map_or(0.0, |n| n.y);
+        assert!(note >= second[3], "the note after it below it");
+        // The arrow between them just clear of both.
+        let between = message_boxes(&layout, 2, 6.3, 14.0);
+        let clear = 14.0 * 0.6;
+        assert!((top(&between) - first[3] - clear).abs() < 1.0, "{} below the first", top(&between) - first[3]);
+        assert!((second[1] - bottom(&between) - clear).abs() < 1.0, "{} above the second", second[1] - bottom(&between));
+        rows_clear(&layout);
+        // Drawn filled with its colour and no line, in the dark theme a tint of it.
+        let svg = super::super::svg(BAKERY, false).unwrap_or_default();
+        assert!(svg.contains("fill=\"#fff4d6\" fill-opacity=\"1.000\" stroke=\"none\""), "{svg}");
+        assert!(svg.contains("fill=\"#c8e6ff\" fill-opacity=\"0.600\" stroke=\"none\""));
+        assert!(!svg.contains(RECT_MARK) && !svg.contains(">rect<") && !svg.contains("rgb("), "no tag or condition");
+        let dark = super::super::svg(BAKERY, true).unwrap_or_default();
+        assert!(dark.contains("fill=\"#fff4d6\" fill-opacity=\"0.180\""), "a tint in the dark");
+    }
+
+    #[test]
+    fn an_arrow_to_its_own_lane_leaves_no_room_for_its_label_above_it() {
+        // Its label is beside its loop: the renderer still kept the label's height above it.
+        let (layout, _) = laid("sequenceDiagram\n    A->>B: 보내기\n    B->>B: 하나<br/>둘<br/>셋<br/>넷<br/>다섯\n    B->>A: 받기");
+        let [sent, own, back] = [0, 1, 2].map(|i| message_boxes(&layout, i, 6.3, 14.0));
+        assert!(top(&own) - bottom(&sent) <= 14.0 * ROW_ROOM + 0.5, "{} between", top(&own) - bottom(&sent));
+        assert!(top(&back) - bottom(&own) <= 14.0 * ROW_ROOM + 0.5);
+        rows_clear(&layout);
+        // Arrows with a line of label each keep the renderer's room.
+        let (plain, _) = laid("sequenceDiagram\n    A->>B: 하나\n    B->>A: 둘");
+        let graph =
+            mermaid_rs_renderer::parse_mermaid_strict("sequenceDiagram\n    A->>B: 하나\n    B->>A: 둘").unwrap_or_else(|e| panic!("{e}")).graph;
+        let options = RenderOptions::default();
+        let raw = mermaid_rs_renderer::compute_layout(&graph, &options.theme, &options.layout);
+        let gap = |l: &Layout| top(&message_boxes(l, 1, 6.3, 14.0)) - bottom(&message_boxes(l, 0, 6.3, 14.0));
+        assert!((gap(&plain) - gap(&raw)).abs() < 0.01, "{} and the renderer's {}", gap(&plain), gap(&raw));
+    }
+
+    #[test]
+    fn css_alphas() {
+        assert_eq!(css_alpha("rgb(1, 2, 3)"), 1.0);
+        assert_eq!(css_alpha("rgba(1, 2, 3, 0.25)"), 0.25);
+        assert_eq!(css_alpha("rgb(1 2 3 / 40%)"), 0.4);
+        assert_eq!(css_alpha("#11223380"), 128.0 / 255.0);
+        assert_eq!(css_alpha("#123f"), 1.0);
+        assert_eq!(css_alpha("rgba(1, 2, 3, 7)"), 1.0);
+        assert_eq!(
+            rect_fills("<rect fill=\"monun-rect#aabbcc/0.500\" fill-opacity=\"0.12\" stroke=\"#000\" stroke-width=\"1.2\"/>"),
+            "<rect fill=\"#aabbcc\" fill-opacity=\"0.500\" stroke=\"none\"/>"
+        );
     }
 
     #[test]
