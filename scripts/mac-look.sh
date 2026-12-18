@@ -144,6 +144,13 @@ PY
 send file.open "$(jq -nc --arg p "$page/빵집 발표.pptx" '{path: $p}')"
 web slides 4
 
+# The group panel's menu on the presentation (its fourth file, where the panel at the window's
+# right edge lists it on the build server's screen), which offers Show in Finder.
+wide="$("$cli" send "$port" ui.inspect | jq '.window[0]')"
+send ui.click "$(jq -nc --argjson w "${wide:-1024}" '{x: ($w - 195), y: 205, button: "right"}')"
+web menu 1
+send ui.key '{"key":"Escape"}'
+
 # The whole screen too: the menu bar and the window's own frame aren't in the app's screenshots.
 screencapture -x "$out/screen.png" || echo "mac-look: no screen capture" >&2
 

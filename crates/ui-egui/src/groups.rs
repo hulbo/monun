@@ -1222,7 +1222,9 @@ fn item_row(tree: &mut Tree, ui: &mut Ui, k: usize, item: &Item, depth: usize) {
                 if ui.button(lang.tr("Copy Full Path")).clicked() {
                     ui.ctx().copy_text(if paths.len() > 1 { paths.join("\r\n") } else { path.clone() });
                 }
-                if cfg!(windows) && ui.button(lang.tr("Show in Folder")).clicked() {
+                if let Some(label) = SHOW_IN_FOLDER
+                    && ui.button(lang.tr(label)).clicked()
+                {
                     show_in_folder(path);
                 }
             }
@@ -1346,14 +1348,32 @@ fn drop_on(tree: &mut Tree, ui: &Ui, head: Rect) {
     tree.action = Some(PanelAction::Arrange { group, files, folder, next_to: Some((near.file.clone(), before)) });
 }
 
-/// Opens Explorer at the folder holding `path`, with the file selected.
+/// The file menu's item that shows a file in its folder, as the system names it; none where there
+/// is no file manager to show it in.
+const SHOW_IN_FOLDER: Option<&str> = if cfg!(windows) {
+    Some("Show in Folder")
+} else if cfg!(target_os = "macos") {
+    Some("Show in Finder")
+} else {
+    None
+};
+
+/// Opens the folder holding `path` with the file selected: in Explorer on Windows, in the Finder
+/// on macOS.
 fn show_in_folder(path: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
     }
-    #[cfg(not(windows))]
+    // `open -R` reveals the file; waited for on a thread of its own, so it leaves no process behind.
+    #[cfg(target_os = "macos")]
+    if let Ok(mut open) = std::process::Command::new("open").arg("-R").arg(path).spawn() {
+        std::thread::spawn(move || {
+            let _ = open.wait();
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = path;
 }
 

@@ -42,6 +42,10 @@ const NAME_MAX: usize = 80;
 /// A presentation's page being written: the tab says so.
 const OPENING: &str = "Opening…";
 
+/// What Open in Default App does, as the system is named.
+const DEFAULT_APP_TIP: &str =
+    if cfg!(target_os = "macos") { "Open the file in the app macOS opens it with" } else { "Open the file in the app Windows opens it with" };
+
 /// Whether a document is shown as a page: an HTML file, a site link or a presentation.
 fn paged(d: &monun_engine::DocState) -> bool {
     d.is_web() || d.is_slides()
@@ -479,7 +483,7 @@ fn slides_strip(app: &mut SheetApp, ui: &mut Ui, t: &Tokens, uid: u64) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(path) = &path
-                && ui.button(lang.tr("Open in Default App")).on_hover_text(lang.tr("Open the file in the app Windows opens it with")).clicked()
+                && ui.button(lang.tr("Open in Default App")).on_hover_text(lang.tr(DEFAULT_APP_TIP)).clicked()
             {
                 open_in_browser(app, path);
             }
