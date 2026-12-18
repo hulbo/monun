@@ -6,6 +6,8 @@
 //! - it let an arrow to its own lane run into the next row (its number over the return arrow);
 //! - it kept a label's height above every arrow, but an arrow to its own lane has its label beside
 //!   the loop: a tall one left that much empty above it;
+//! - where that label reached over the next arrow, it put the next arrow's label below its arrow
+//!   or slid it along, where Mermaid keeps every label centred above its arrow;
 //! - it drew `rect rgb(…)` as a frame tagged "rect" with the colour as its condition, where
 //!   Mermaid fills its rows' background with the colour.
 //!
@@ -25,6 +27,9 @@ const TITLE_GAP: f32 = 4.0;
 const FOOT_GAP: f32 = 16.0;
 /// Round a label's text, as the renderer draws its background.
 const LABEL_PAD: f32 = 3.0;
+/// From an arrow up to the foot of its label's text. The renderer draws a box round a label (its
+/// text with 2 round it) within 2.4 of the arrow, as over it; past that none, as Mermaid draws.
+const LABEL_LIFT: f32 = 5.0;
 /// The most room between a row and those above it, in lines (of the font's size): a little more
 /// than the renderer's between two arrows with a line of label each.
 const ROW_ROOM: f32 = 1.0;
@@ -134,6 +139,7 @@ pub(super) fn tidy(source: &str, graph: &Graph, layout: &mut Layout, font_size: 
     let places = note_places(source, graph).unwrap_or_else(|| vec![NotePlace::default(); graph.sequence_notes.len()]);
     let badge = (font_size * 0.45).max(6.0);
     let frames = frame_order(graph, layout);
+    labels_above(layout);
     // Closed up only where the frames are fitted after, which gives their titles room again.
     if frames.is_some() {
         close_rows(layout, badge, font_size);
@@ -177,6 +183,23 @@ fn fit_frames(graph: &Graph, places: &[NotePlace], frames: &[usize], layout: &mu
         if let Some(frame) = frames.get(d).and_then(|&f| graph.sequence_frames.get(f)) {
             let source_index = frames.get(d).copied().unwrap_or(0);
             fit_frame(layout, graph, places, frames, d, frame, source_index, badge, font_size);
+        }
+    }
+}
+
+/// Each arrow between two lanes with its label centred just above it, as Mermaid draws it (and the
+/// renderer does with nothing in the way). Where something was in the way, the label of an arrow
+/// to its own lane above, the renderer slid the label along its arrow or put it below; here the
+/// rows are opened up for it instead ([`open_rows`]).
+fn labels_above(layout: &mut Layout) {
+    for edge in &mut layout.edges {
+        let (Some(label), Some(&(x0, y0)), Some(&(x1, _))) = (&edge.label, edge.points.first(), edge.points.last()) else {
+            continue;
+        };
+        let level = edge.points.iter().all(|p| (p.1 - y0).abs() < 0.5);
+        if level && (x1 - x0).abs() >= 1.0 {
+            let anchor = ((x0 + x1) / 2.0, y0 - LABEL_LIFT - label.height / 2.0);
+            edge.label_anchor = Some(anchor);
         }
     }
 }
@@ -919,9 +942,50 @@ mod tests {
         let graph =
             mermaid_rs_renderer::parse_mermaid_strict("sequenceDiagram\n    A->>B: 하나\n    B->>A: 둘").unwrap_or_else(|e| panic!("{e}")).graph;
         let options = RenderOptions::default();
-        let raw = mermaid_rs_renderer::compute_layout(&graph, &options.theme, &options.layout);
+        let mut raw = mermaid_rs_renderer::compute_layout(&graph, &options.theme, &options.layout);
+        labels_above(&mut raw);
         let gap = |l: &Layout| top(&message_boxes(l, 1, 6.3, 14.0)) - bottom(&message_boxes(l, 0, 6.3, 14.0));
         assert!((gap(&plain) - gap(&raw)).abs() < 0.01, "{} and the renderer's {}", gap(&plain), gap(&raw));
+    }
+
+    /// Every arrow between two lanes has its label centred just above it.
+    fn labels_over_arrows(layout: &Layout) {
+        for (i, edge) in layout.edges.iter().enumerate() {
+            let (Some(label), Some(&(x0, y0)), Some(&(x1, y1))) = (&edge.label, edge.points.first(), edge.points.last()) else {
+                continue;
+            };
+            if (y1 - y0).abs() > 0.5 || (x1 - x0).abs() < 1.0 {
+                continue;
+            }
+            let (x, y) = edge.label_anchor.unwrap_or_else(|| panic!("message {i} has no label place"));
+            assert!((x - (x0 + x1) / 2.0).abs() < 0.5, "message {i}'s label at {x}, its arrow from {x0} to {x1}");
+            // Clear of it by more than the renderer's 2.4 that would draw a box round the label.
+            let foot = y + label.height / 2.0 + 2.0;
+            assert!(y0 - foot > 2.4, "message {i}'s label at {y}, its arrow at {y0}");
+            assert!(y0 - foot <= 6.0, "message {i}'s label {} above its arrow", y0 - y);
+        }
+    }
+
+    #[test]
+    fn a_label_stays_above_its_arrow_under_a_tall_one_beside_a_loop() {
+        // The label beside the loop reaches over the next arrow: the renderer put that arrow's label
+        // below it, and the reply's along it, past the rect.
+        let source = "sequenceDiagram\n    participant 손님\n    participant 빵집\n    rect rgb(255, 244, 214)\n    손님->>손님: 장바구니 정리<br/>쿠폰 확인\n    손님->>빵집: 주문\n    end\n    빵집-->>손님: 영수증";
+        let (layout, _) = laid(source);
+        labels_over_arrows(&layout);
+        rows_clear(&layout);
+        // Below the loop's label, by no more than a line.
+        let [own, order] = [0, 1].map(|i| message_boxes(&layout, i, 6.3, 14.0));
+        assert!(top(&order) - bottom(&own) <= 14.0 * ROW_ROOM + 0.5, "{} between", top(&order) - bottom(&own));
+        // The reply below the rect, its label too.
+        let s = seq(&layout);
+        let rect = s.boxes.first().map(|b| b.y + b.height).unwrap_or_else(|| panic!("no rect"));
+        assert!(top(&message_boxes(&layout, 2, 6.3, 14.0)) >= rect);
+        for source in [BAKERY, NESTED] {
+            let (layout, _) = laid(source);
+            labels_over_arrows(&layout);
+            rows_clear(&layout);
+        }
     }
 
     #[test]
