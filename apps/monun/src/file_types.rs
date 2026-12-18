@@ -192,4 +192,20 @@ mod tests {
             assert!(!entries.iter().any(|e| e.key == format!(r"Software\Classes\{ext}") && e.name.is_empty()));
         }
     }
+
+    #[test]
+    fn the_mac_app_opens_the_same_types() {
+        // Monun.app's document types (packaging/macos/Info.plist), one per type with its name.
+        let plist = include_str!("../../../packaging/macos/Info.plist");
+        let types: Vec<(String, String)> = plist
+            .split("<key>CFBundleTypeName</key>")
+            .skip(1)
+            .map(|d| {
+                let strings: Vec<&str> = d.split("<string>").skip(1).filter_map(|s| s.split("</string>").next()).collect();
+                (strings.get(1).map(|e| format!(".{e}")).unwrap_or_default(), strings.first().copied().unwrap_or_default().to_owned())
+            })
+            .collect();
+        let want: Vec<(String, String)> = TYPES.iter().map(|(e, n)| ((*e).to_owned(), (*n).to_owned())).collect();
+        assert_eq!(types, want);
+    }
 }

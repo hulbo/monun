@@ -1,0 +1,79 @@
+# macOS: Monun.app and its disk image, built on GitHub's Apple Silicon Macs (standard runners are
+# free for a public repository). Runs when asked (Actions › Mac › Run workflow, or
+# `gh workflow run mac.yml`) and for each release tag, whose GitHub release then gets the disk
+# image too. Never on an ordinary push to main.
+#
+# What it makes is in the run's artifact "Monun-mac": the disk image and a look at the app
+# (screenshots of a workbook and a document, the app's log; scripts/mac-look.sh).
+name: Mac
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [mac-build]
+    tags: ['v*']
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      # Attaching the disk image to a release (tags only).
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: mac-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mac-release-
+
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Build
+        run: cargo build --release --locked -p monun -p monun-cli
+
+      - name: Licences
+        run: |
+          mkdir -p dist
+          cargo run --release --locked --quiet -p xtask --no-default-features -- third-party dist/THIRD-PARTY-LICENSES.txt
+
+      - name: Bundle
+        run: bash scripts/mac-bundle.sh --dmg
+
+      - name: Look at the app
+        continue-on-error: true
+        run: bash scripts/mac-look.sh dist/look
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Monun-mac
+          path: |
+            dist/*.dmg
+            dist/look/
+          if-no-files-found: warn
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # release.ps1 pushes the tag, then makes the release: wait for it.
+          for _ in $(seq 1 30); do
+            gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 && break
+            sleep 60
+          done
+          gh release upload "$GITHUB_REF_NAME" dist/Monun-*-mac.dmg --clobber
