@@ -65,6 +65,12 @@ its `build.rs` compiles with javac and d8 into a dex the library embeds (`src/te
   (`file_tabs::new_other`, `file.new {document, name}`) makes one by name, one entry for every kind.
 - Translations: `crates/ui-egui/src/i18n/ko.rs` (`cargo xtask i18n-report` lists gaps); wrap new
   labels in `lang.tr(...)`.
+- macOS: no Mac here; GitHub's Mac runners build it (`.github/workflows/mac.yml`: when asked, on a
+  push to the `mac-build` branch and for release tags, never on a push to main). It bundles
+  `Monun.app` (`scripts/mac-bundle.sh`, `packaging/macos/Info.plist`, whose document types must
+  match `file_types::TYPES`), makes the disk image, screenshots the app (`scripts/mac-look.sh`)
+  into the run's artifact `Monun-mac`, and a tag's run attaches the disk image to its release.
+  Web tabs and self-update are Windows only.
 - App icon: `assets/app-icon/monun.svg` is the source; the PNG, `.ico` and `.icns` files are
   rendered from it (see `assets/app-icon/README.md`).
 - PDF tabs: `crates/ui-egui/src/pdf_view/` (feature `pdf`, desktop and the Android app), drawn by `pdfcraft-render`

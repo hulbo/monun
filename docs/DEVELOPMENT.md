@@ -43,6 +43,17 @@ NanoGit의 방식과 같습니다(`crates/ui-egui/src/update.rs`).
 - 바탕화면의 '모눈 업데이트' 바로가기는 설치 프로그램이 만듭니다(`monun.exe --update`, 작업 `updateicon`). 묻지 않고 받아 설치합니다. 모눈이 이미 켜져 있으면 single instance가 `update`를 넘겨받아 그 모눈이 업데이트합니다.
 - 서명 대신 HTTPS와 SHA-256으로 확인합니다. 설치 파일과 `latest.json`이 같은 GitHub 릴리스에 있으므로, 저장소 권한을 가진 사람만 바꿀 수 있습니다.
 
+### 맥 (시험 중)
+
+맥이 없어도 GitHub의 맥 빌드 서버(Actions, `.github/workflows/mac.yml`)로 만듭니다. 공개 저장소라 무료이고, 보통의 main 푸시에는 돌지 않습니다.
+
+- **언제 도나:** Actions › Mac › Run workflow(또는 `gh workflow run mac.yml`), `mac-build` 브랜치에 푸시할 때(맥 쪽을 고쳐 볼 때), 릴리스 태그(`v*`)를 올릴 때.
+- **하는 일:** Apple Silicon 맥(`macos-15`)에서 릴리스 빌드 → `THIRD-PARTY-LICENSES.txt` → `scripts/mac-bundle.sh --dmg`로 `dist/Monun.app`과 `dist/Monun-<버전>-mac.dmg` → `scripts/mac-look.sh`로 앱을 `--control`로 띄워 통합 문서 · 문서 화면을 찍습니다. 결과는 실행의 아티팩트 `Monun-mac`(dmg, `look/`의 스크린샷과 앱 로그)에 있고, `gh run download <실행 번호> -n Monun-mac`으로 받습니다. 처음 빌드는 30분쯤, 캐시가 있으면 더 짧습니다.
+- **릴리스:** 태그로 돈 실행은 릴리스가 만들어지기를 기다렸다가 dmg를 그 릴리스에 붙입니다(`release.ps1`은 그대로).
+- **앱 묶음:** `packaging/macos/Info.plist`(버전은 `@VERSION@`)의 문서 형식은 Windows가 등록하는 형식(`apps/monun/src/file_types.rs`)과 같아야 하고, 테스트 `the_mac_app_opens_the_same_types`가 확인합니다. Apple 개발자 서명 없이 ad hoc 서명만 하므로, 받은 앱은 처음 한 번 '그래도 열기'가 필요합니다. 맥에서 직접 빌드한 앱은 그냥 열립니다.
+- **맥에서 직접:** Xcode Command Line Tools와 Rust를 설치하고 `cargo build --release -p monun -p monun-cli && bash scripts/mac-bundle.sh`.
+- **아직 없는 것:** 웹 탭(WebView2 대신 맥의 WKWebView), 앱 안 업데이트(`installed`가 Windows 설치본만 봄), 인텔 맥 빌드.
+
 ### 안드로이드 (만드는 중)
 
 설치 안내(집 PC에서 폰에 설치하기, 폰 준비, 토큰, 덱스)는 [ANDROID.md](ANDROID.md), 빌드와 설치는 `pwsh scripts/android.ps1`(`-Setup`, `-Emulator`, `-NoInstall`, `-Serial`)입니다.
@@ -182,6 +193,7 @@ pwsh scripts/release.ps1 -Version 1.2.0
 4. "모눈 1.2.0" 커밋과 `v1.2.0` 태그를 main에 올리고, 지난 릴리스 뒤의 커밋 목록으로 GitHub 릴리스를 만듭니다.
 5. 릴리스에 설치 파일과 함께 `latest.json`(버전, 설치 파일 주소, SHA-256, 변경 목록, 날짜)을 올립니다. 설치한 모눈은 이것을 보고 업데이트합니다.
 
+- 태그가 올라가면 맥 빌드 서버(`.github/workflows/mac.yml`)가 맥용 `Monun-1.2.0-mac.dmg`를 만들어 같은 릴리스에 붙입니다(30분쯤 뒤).
 - `-BuildOnly`는 설치 파일만 만들고 버전 · git · GitHub는 건드리지 않습니다.
 - `target\release`의 모눈이 실행 중이면 `target\installer`에서 따로 빌드합니다.
 - 설치 파일은 사용자 단위로 `%LOCALAPPDATA%\Programs\Monun`에 설치되고, 라이선스 파일(`LICENSE-*`, `NOTICE`, `ATTRIBUTION.md`, `THIRD-PARTY-LICENSES.txt`)을 함께 넣습니다. 제거할 때는 자기가 등록한 연결 프로그램 항목만 지우고 `%APPDATA%\Monun`은 남깁니다.
