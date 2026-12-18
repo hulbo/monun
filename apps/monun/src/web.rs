@@ -1,35 +1,43 @@
-//! Web tabs' pages (Windows): each a WebView2 view (the Edge engine Windows has, through Tauri's
-//! `wry`) placed in the window where the tab's page goes ([`monun_ui_egui::web_view`]). A view
-//! is made the first time its tab is shown, follows the window as it is moved and resized, hides
-//! while its tab isn't in front, and closes with its tab. A link that would open a window of its
-//! own opens in the same tab.
+//! Web tabs' pages: each the system's web view (through Tauri's `wry`: on Windows WebView2, the
+//! Edge engine; on macOS WebKit's) placed in the window where the tab's page goes
+//! ([`monun_ui_egui::web_view`]). A view is made the first time its tab is shown, follows the
+//! window as it is moved and resized, hides while its tab isn't in front, and closes with its tab.
+//! A link that would open a window of its own opens in the same tab.
 //!
-//! A view is a window of its own over the app's: what the app floats over the page (the memo or
-//! group panel as a layer, a menu, a dialog, a tooltip) is cut out of it with a window region, and
-//! shows through, with the page around it. A click on the app's own parts takes the keyboard back
-//! from the page.
+//! What the app floats over the page (the memo or group panel as a layer, a menu, a dialog, a
+//! tooltip) shows over it: on Windows it is cut out of the view, with the page around it
+//! ([`windows`]); on macOS the view shows the largest part of the page it leaves clear ([`mac`]).
+//! A click on the app's own parts takes the keyboard back from the page.
 //!
-//! Sign-ins and cookies are kept in `%LOCALAPPDATA%\Monun\WebView2`; a test run keeps its own in
-//! a folder of its own, removed at its end.
+//! Sign-ins and cookies are kept in `%LOCALAPPDATA%\Monun\WebView2` (on macOS, where WebKit keeps
+//! the app's); a test run keeps its own in a folder of its own, removed at its end (on macOS, in
+//! memory).
 //!
 //! The mouse's Back and Forward buttons go through the page's own pages ([`STEPS`]); once there is
 //! none left that way, the page passes the button on and the app goes to the file before or after
 //! ([`monun_ui_egui::file_history`]).
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
+use mac::{Frame, address};
 use monun_ui_egui::web_view::{Order, Page, State};
-use winsafe::prelude::*;
-use winsafe::{self as w, co};
+#[cfg(target_os = "windows")]
+use windows::{Frame, address};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
-/// The window class of the window `wry` hosts a view in.
-const CONTAINER: &str = "WRY_WEBVIEW";
+/// Why a page whose address the web view can't read isn't shown.
+const UNREADABLE: &str = "This address can't be opened.";
 
 /// What a page's handlers saw since the last frame: its title, whether it is loading, the
 /// addresses it asked to open in a window of their own, and the mouse's Back (`true`) and Forward
@@ -84,8 +92,8 @@ struct View {
     url: String,
     rect: Option<[u32; 4]>,
     seen: Rc<RefCell<Seen>>,
-    /// The window the view is in, and the holes cut out of it.
-    container: Option<w::HWND>,
+    /// Where the view is in the window, and what floats over it.
+    frame: Frame,
     holes: Vec<[i32; 4]>,
 }
 
@@ -97,12 +105,21 @@ pub struct Web {
     failed: HashMap<u64, (String, String)>,
     /// A test run's data folder, removed at its end.
     temporary: Option<PathBuf>,
+    /// A test run with no folder of its own (macOS): its pages keep nothing, in memory.
+    private: bool,
 }
 
 impl Web {
-    /// The web views, keeping their data in `data` (removed at the end when `temporary`).
-    pub fn new(data: PathBuf, temporary: bool) -> Web {
-        Web { context: WebContext::new(Some(data.clone())), views: HashMap::new(), failed: HashMap::new(), temporary: temporary.then_some(data) }
+    /// The web views, keeping their data in `data` (the system's place with none), and a test
+    /// run's (`temporary`) only until its end.
+    pub fn new(data: Option<PathBuf>, temporary: bool) -> Web {
+        Web {
+            context: WebContext::new(data.clone()),
+            views: HashMap::new(),
+            failed: HashMap::new(),
+            private: temporary && data.is_none(),
+            temporary: data.filter(|_| temporary),
+        }
     }
 
     /// After the app has drawn a frame: the pages it lists are made, placed, shown or hidden, those
@@ -123,29 +140,28 @@ impl Web {
         for pane in &state.panes {
             if let Some(view) = self.views.get_mut(&pane.id) {
                 if view.url != pane.url {
-                    let _ = view.webview.load_url(&pane.url);
+                    match address(&pane.url) {
+                        Some(url) => {
+                            let _ = view.webview.load_url(&url);
+                        }
+                        None => {
+                            self.failed.insert(pane.id, (pane.url.clone(), UNREADABLE.to_string()));
+                        }
+                    }
                     view.url.clone_from(&pane.url);
                 }
+                // Placed again when it moves or what floats over it changes (on Windows the region
+                // cut out of it is its size).
                 let moved = view.rect != pane.rect;
+                if moved || view.holes != pane.holes {
+                    view.holes.clone_from(&pane.holes);
+                    view.frame.place(&view.webview, pane.rect, &pane.holes, moved);
+                }
                 if moved {
-                    if let Some(r) = pane.rect {
-                        let _ = view.webview.set_bounds(bounds(r));
-                    }
                     if view.rect.is_some() != pane.rect.is_some() {
                         let _ = view.webview.set_visible(pane.rect.is_some());
                     }
                     view.rect = pane.rect;
-                }
-                // Cut again when the holes change, or the page's size (the region is its size).
-                if let Some([_, _, wide, high]) = pane.rect
-                    && (moved || view.holes != pane.holes)
-                {
-                    view.holes.clone_from(&pane.holes);
-                    if let Some(container) = &view.container
-                        && let Err(e) = cut(container, wide, high, &pane.holes)
-                    {
-                        log::debug!("web page holes: {e}");
-                    }
                 }
                 continue;
             }
@@ -154,19 +170,17 @@ impl Web {
                 continue;
             }
             let seen = Rc::new(RefCell::new(Seen::default()));
-            match build(&mut self.context, window, &pane.url, pane.rect, &seen, ctx) {
+            let made = address(&pane.url).ok_or_else(|| UNREADABLE.to_string()).and_then(|url| {
+                let page = Made { url: &url, rect: pane.rect, private: self.private };
+                build(&mut self.context, window, &page, &seen, ctx)
+            });
+            match made {
                 Ok(webview) => {
                     self.failed.remove(&pane.id);
-                    // Its window: the one of the class no other view is in.
-                    let container = containers().into_iter().find(|c| !self.views.values().any(|v| v.container.as_ref() == Some(c)));
-                    if let (Some(c), Some([_, _, wide, high])) = (&container, pane.rect)
-                        && !pane.holes.is_empty()
-                        && let Err(e) = cut(c, wide, high, &pane.holes)
-                    {
-                        log::debug!("web page holes: {e}");
-                    }
+                    let frame = Frame::new(&webview, &self.views.values().map(|v| &v.frame).collect::<Vec<_>>());
+                    frame.place(&webview, pane.rect, &pane.holes, false);
                     let holes = pane.holes.clone();
-                    self.views.insert(pane.id, View { webview, url: pane.url.clone(), rect: pane.rect, seen, container, holes });
+                    self.views.insert(pane.id, View { webview, url: pane.url.clone(), rect: pane.rect, seen, frame, holes });
                 }
                 Err(why) => {
                     log::warn!("web page {}: {why}", pane.url);
@@ -199,8 +213,8 @@ impl Web {
                 Err(_) => (String::new(), false, Vec::new()),
             };
             // A link to a window of its own opens here, in the tab.
-            if let Some(url) = opened.last() {
-                let _ = view.webview.load_url(url);
+            if let Some(url) = opened.last().and_then(|u| address(u)) {
+                let _ = view.webview.load_url(&url);
             }
             // Before its first page has loaded a view is at about:blank: its address is the one given.
             let url = view.webview.url().ok().filter(|u| !u.is_empty() && u != "about:blank").unwrap_or_else(|| view.url.clone());
@@ -209,6 +223,8 @@ impl Web {
         for (id, (url, why)) in &self.failed {
             state.pages.insert(*id, Page { url: url.clone(), error: Some(why.clone()), ..Page::default() });
         }
+        // A page sent to an address it couldn't read goes; its tab says why.
+        self.views.retain(|id, _| !self.failed.contains_key(id));
     }
 
     /// Closes every page (the app is ending), and a test run's data folder goes.
@@ -220,42 +236,6 @@ impl Web {
     }
 }
 
-/// The windows views are in (`wry`'s, of class [`CONTAINER`]) in this process's windows.
-fn containers() -> Vec<w::HWND> {
-    let me = w::GetCurrentProcessId();
-    let mut found = Vec::new();
-    let _ = w::EnumWindows(|top: w::HWND| {
-        if top.GetWindowThreadProcessId().1 == me {
-            top.EnumChildWindows(|child: w::HWND| {
-                if child.GetClassName().is_ok_and(|class| class == CONTAINER) {
-                    found.push(child);
-                }
-                true
-            });
-        }
-        true
-    });
-    found
-}
-
-/// Cuts `holes` (physical pixels from its top left corner) out of a view's window `wide` × `high`,
-/// or with none, shows all of it.
-fn cut(container: &w::HWND, wide: u32, high: u32, holes: &[[i32; 4]]) -> w::SysResult<()> {
-    if holes.is_empty() {
-        return container.SetWindowRgn(&w::HRGN::NULL, true);
-    }
-    let size = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
-    let mut shown = w::HRGN::CreateRectRgn(w::RECT { left: 0, top: 0, right: size(wide), bottom: size(high) })?;
-    for &[x, y, hole_w, hole_h] in holes {
-        let hole = w::HRGN::CreateRectRgn(w::RECT { left: x, top: y, right: x.saturating_add(hole_w), bottom: y.saturating_add(hole_h) })?;
-        shown.CombineRgn(&shown, &hole, co::RGN::DIFF)?;
-    }
-    container.SetWindowRgn(&shown, true)?;
-    // The window owns the region now: it must not be deleted here.
-    let _ = shown.leak();
-    Ok(())
-}
-
 /// Where a page goes, in the window's physical pixels.
 fn bounds([x, y, w, h]: [u32; 4]) -> Rect {
     Rect {
@@ -264,20 +244,28 @@ fn bounds([x, y, w, h]: [u32; 4]) -> Rect {
     }
 }
 
-/// A view of `url` in the window at `rect`, telling `seen` its title, its loading and the windows
-/// it asks for, and the app to draw again when they change.
+/// A page to make: the address its view is given, where it goes, and whether it keeps nothing.
+struct Made<'a> {
+    url: &'a str,
+    rect: Option<[u32; 4]>,
+    private: bool,
+}
+
+/// A view of `page` in the window, telling `seen` its title, its loading and the windows it asks
+/// for, and the app to draw again when they change.
 fn build(
     context: &mut WebContext,
     window: &impl HasWindowHandle,
-    url: &str,
-    rect: Option<[u32; 4]>,
+    page: &Made,
     seen: &Rc<RefCell<Seen>>,
     ctx: &egui::Context,
 ) -> Result<WebView, String> {
     let (title, load, open, steps) = (Rc::clone(seen), Rc::clone(seen), Rc::clone(seen), Rc::clone(seen));
     let (c1, c2, c3, c4) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone());
+    let rect = page.rect;
     WebViewBuilder::new_with_web_context(context)
-        .with_url(url)
+        .with_url(page.url)
+        .with_incognito(page.private)
         .with_initialization_script(STEPS)
         // A page passing the mouse's Back or Forward button on ([`STEPS`]) goes nowhere.
         .with_navigation_handler(move |to| {

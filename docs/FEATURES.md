@@ -210,7 +210,7 @@ Postman처럼 API를 보내고 응답을 봅니다. 요청은 `.http` 파일(VS 
 | **PDF** | 쪽 연속 스크롤, 너비 맞춤 · 확대, 한 쪽 · 두 쪽, 목차(책갈피), 찾기, 글자 선택 · 복사. 파일마다 마지막 쪽과 배율을 기억합니다. 암호가 걸린 PDF는 열지 못합니다 |
 | **그림** | .png · .jpg · .gif · .bmp · .webp · .ico · .tif. 창에 맞춰 보기, 실제 크기, 확대 · 축소 |
 | **PowerPoint** | .pptx · .ppsx · .potx · .pptm 슬라이드를 위에서 아래로 넘겨 봅니다. 차트는 제목만, EMF · WMF 그림과 동영상은 보이지 않습니다. '기본 앱에서 열기'로 PowerPoint에서 엽니다 |
-| **웹 페이지 · 사이트 연결** | .html · .htm과 사이트 연결(.url)을 Edge 웹 보기(WebView2)로 봅니다. 로그인 · 스크립트가 Edge와 같이 동작하고, 연결은 .url 파일이라 그룹과 프로젝트에 넣을 수 있습니다 |
+| **웹 페이지 · 사이트 연결** | .html · .htm과 사이트 연결(.url)을 Edge 웹 보기(WebView2)로 봅니다(맥은 Safari와 같은 WebKit). 로그인 · 스크립트가 Edge와 같이 동작하고, 연결은 .url 파일이라 그룹과 프로젝트에 넣을 수 있습니다 |
 
 - 그룹과 프로젝트에는 다른 파일처럼 들어갑니다.
 - 바깥에서 바뀐 HTML · PowerPoint 파일은 다시 읽어 보여 줍니다.
@@ -233,7 +233,7 @@ Postman처럼 API를 보내고 응답을 봅니다. 요청은 `.http` 파일(VS 
 
 - **자동 복구:** 저장하지 않은 변경이 있으면 10분마다 `%APPDATA%\Monun\recovery`에 사본을 씁니다. 비정상 종료 뒤 다시 켜면 '제목 (복구됨)'으로 열어 줍니다.
 - **설정과 로그:** `%APPDATA%\Monun`(`prefs.json`, `ui.json`, `logs\monun.log`). 업데이트나 제거 때도 지우지 않습니다.
-- **웹 보기의 로그인 · 쿠키:** `%LOCALAPPDATA%\Monun\WebView2`.
+- **웹 보기의 로그인 · 쿠키:** `%LOCALAPPDATA%\Monun\WebView2`(맥은 WebKit이 앱마다 두는 곳).
 
 ## 13. 안드로이드 (만드는 중)
 

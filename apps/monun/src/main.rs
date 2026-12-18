@@ -19,7 +19,7 @@ mod logging;
 mod native_menu;
 mod print;
 mod single_instance;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod web;
 
 use std::cell::RefCell;
@@ -38,8 +38,8 @@ struct App {
     menu: Option<native_menu::NativeMenu>,
     #[cfg(target_os = "macos")]
     events: fmv_macos_events::Inbox,
-    /// Web tabs' pages, each a WebView2 view in the window.
-    #[cfg(target_os = "windows")]
+    /// Web tabs' pages, each the system's web view in the window (WebView2, WebKit).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     web: web::Web,
 }
 
@@ -92,14 +92,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.ui(ui);
         // The web tabs' pages where the frame just drawn puts them.
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.web.sync(&*frame, &mut self.app.web, ui.ctx());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = frame;
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         print::finish_pending_jobs();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.web.close();
         // The pages presentations were shown as.
         monun_ui_egui::slides_view::clean_up();
@@ -638,7 +638,10 @@ fn main() -> eframe::Result<()> {
                 #[cfg(target_os = "macos")]
                 events: apple_events.connect(&cc.egui_ctx),
                 #[cfg(target_os = "windows")]
-                web: web::Web::new(web_data(), !persists()),
+                web: web::Web::new(Some(web_data()), !persists()),
+                // WebKit keeps the app's sign-ins and cookies in its own place.
+                #[cfg(target_os = "macos")]
+                web: web::Web::new(None, !persists()),
             }))
         }),
     )

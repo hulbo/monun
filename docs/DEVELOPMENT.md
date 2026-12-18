@@ -48,11 +48,12 @@ NanoGit의 방식과 같습니다(`crates/ui-egui/src/update.rs`).
 맥이 없어도 GitHub의 맥 빌드 서버(Actions, `.github/workflows/mac.yml`)로 만듭니다. 공개 저장소라 무료이고, 보통의 main 푸시에는 돌지 않습니다.
 
 - **언제 도나:** Actions › Mac › Run workflow(또는 `gh workflow run mac.yml`), `mac-build` 브랜치에 푸시할 때(맥 쪽을 고쳐 볼 때), 릴리스 태그(`v*`)를 올릴 때.
-- **하는 일:** Apple Silicon 맥(`macos-15`)에서 릴리스 빌드 → `THIRD-PARTY-LICENSES.txt` → `scripts/mac-bundle.sh --dmg`로 `dist/Monun.app`과 `dist/Monun-<버전>-mac.dmg` → `scripts/mac-look.sh`로 앱을 `--control`로 띄워 통합 문서 · 문서 화면을 찍습니다. 결과는 실행의 아티팩트 `Monun-mac`(dmg, `look/`의 스크린샷과 앱 로그)에 있고, `gh run download <실행 번호> -n Monun-mac`으로 받습니다. 처음 빌드는 30분쯤, 캐시가 있으면 더 짧습니다.
+- **하는 일:** Apple Silicon 맥(`macos-15`)에서 릴리스 빌드 → `THIRD-PARTY-LICENSES.txt` → `scripts/mac-bundle.sh --dmg`로 `dist/Monun.app`과 `dist/Monun-<버전>-mac.dmg` → `scripts/mac-look.sh`로 앱을 `--control`로 띄워 통합 문서 · 문서 · 웹 페이지(위에 대화 상자를 띄운 것도) · 프레젠테이션 화면을 찍습니다(웹 보기는 앱 스크린샷에 나오지 않아 화면 전체를 찍고, 그때의 `ui.inspect`를 옆에 둡니다). 결과는 실행의 아티팩트 `Monun-mac`(dmg, `look/`의 스크린샷과 앱 로그)에 있고, `gh run download <실행 번호> -n Monun-mac`으로 받습니다. 처음 빌드는 30분쯤, 캐시가 있으면 더 짧습니다.
 - **릴리스:** 태그로 돈 실행은 릴리스가 만들어지기를 기다렸다가 dmg를 그 릴리스에 붙입니다(`release.ps1`은 그대로).
 - **앱 묶음:** `packaging/macos/Info.plist`(버전은 `@VERSION@`)의 문서 형식은 Windows가 등록하는 형식(`apps/monun/src/file_types.rs`)과 같아야 하고, 테스트 `the_mac_app_opens_the_same_types`가 확인합니다. Apple 개발자 서명 없이 ad hoc 서명만 하므로, 받은 앱은 처음 한 번 '그래도 열기'가 필요합니다. 맥에서 직접 빌드한 앱은 그냥 열립니다.
 - **맥에서 직접:** Xcode Command Line Tools와 Rust를 설치하고 `cargo build --release -p monun -p monun-cli && bash scripts/mac-bundle.sh`.
-- **아직 없는 것:** 웹 탭(WebView2 대신 맥의 WKWebView), 앱 안 업데이트(`installed`가 Windows 설치본만 봄), 인텔 맥 빌드.
+- **웹 탭:** 맥은 WebKit 보기(WKWebView)를 Windows와 같은 `wry`로 띄웁니다(`apps/monun/src/web/mac.rs`). 보기에 구멍을 낼 수 없어, 페이지를 제 `NSView` 안에 넣고 위에 뜬 메뉴 · 대화 상자 · 그룹 패널을 비켜 난 가장 넓은 부분만 보여 줍니다(`web_view::open_part`). WebKit이 읽지 못하는 주소는 `%XX`로 바꾸거나 열지 않습니다(`wry`는 그런 주소에서 멈춥니다).
+- **아직 없는 것:** 앱 안 업데이트(`installed`가 Windows 설치본만 봄), 인텔 맥 빌드.
 
 ### 안드로이드 (만드는 중)
 
@@ -133,8 +134,8 @@ apps/monun · monun-cli · monun-web · monun-android   데스크톱 앱, 명령
 | PDF | `pdf_view` | [PdfCraft](https://github.com/storytold/pdfcraft) 렌더러(고정 커밋) |
 | Word | `word_view` | [WordCraft](https://github.com/storytold/wordcraft) 엔진(고정 커밋) |
 | 한글 | `hwp_view` | [rhwp](https://github.com/edwardkim/rhwp) 0.9.0 |
-| PowerPoint | `slides_view` | 자체 `crates/pptx` → HTML, WebView2로 표시 |
-| 웹 페이지 | `web_view` | `wry`(WebView2) |
+| PowerPoint | `slides_view` | 자체 `crates/pptx` → HTML, 웹 보기(WebView2, 맥은 WebKit)로 표시 |
+| 웹 페이지 | `web_view` | `wry`(WebView2, 맥은 WKWebView) |
 | API 요청 | `api_view` | `ureq` |
 
 ## 검사와 테스트

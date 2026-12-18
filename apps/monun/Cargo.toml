@@ -59,6 +59,14 @@ muda = { version = "0.21", default-features = false }
 # by PdfCraft and PhotoCraft) registers the handler (Objective-C interop needs unsafe, which our
 # workspace forbids) behind a safe API. Pinned exactly: review the diff before bumping.
 fmv-macos-events = "=0.1.0"
+# Web tabs (`web.rs`, `web/mac.rs`): WebKit's view in the window through the same `wry` as on
+# Windows, and AppKit's safe bindings to keep a page clear of what floats over it (a view it goes
+# in) and to try an address before `wry` gets it; all already in Cargo.lock (wry, winit). Pinned
+# exactly: review the diff before bumping.
+wry = { version = "=0.57.2", default-features = false }
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSGeometry", "NSString", "NSURL"] }
 
 # tests/mac_menu_appkit.rs: reads AppKit's menu bar back. Already in Cargo.lock (muda, winit);
 # pinned exactly to the same versions.

@@ -70,7 +70,7 @@ its `build.rs` compiles with javac and d8 into a dex the library embeds (`src/te
   `Monun.app` (`scripts/mac-bundle.sh`, `packaging/macos/Info.plist`, whose document types must
   match `file_types::TYPES`), makes the disk image, screenshots the app (`scripts/mac-look.sh`)
   into the run's artifact `Monun-mac`, and a tag's run attaches the disk image to its release.
-  Web tabs and self-update are Windows only.
+  Self-update is Windows only.
 - App icon: `assets/app-icon/monun.svg` is the source; the PNG, `.ico` and `.icns` files are
   rendered from it (see `assets/app-icon/README.md`).
 - PDF tabs: `crates/ui-egui/src/pdf_view/` (feature `pdf`, desktop and the Android app), drawn by `pdfcraft-render`
@@ -113,7 +113,7 @@ its `build.rs` compiles with javac and d8 into a dex the library embeds (`src/te
   which becomes the working root; while one is in use (`github::repo_project`) it is only read: the
   group panel lists its files, a tap fetches one, a file the repository lacks is dimmed and can't
   be picked (no message, nothing taken out), and nothing is written.
-- Web tabs: `crates/ui-egui/src/web_view.rs` and `apps/monun/src/web.rs` (Windows). An HTML file or
+- Web tabs: `crates/ui-egui/src/web_view.rs` and `apps/monun/src/web.rs` (Windows and macOS). An HTML file or
   a site link (`.url`, which New › Site Link writes) is an empty read-only tab to the engine
   (`TextKind::Web`, `docs::web_workbook`). Each frame the tab lists which page shows where
   (`web.panes`, physical pixels; hidden behind the Backstage) and what was asked of it
@@ -124,8 +124,13 @@ its `build.rs` compiles with javac and d8 into a dex the library embeds (`src/te
   default features) as a child of the eframe window, cuts the holes out of its `WRY_WEBVIEW`
   container with a window region (`winsafe =0.0.29`, safe Win32; the region is the window's once
   set, so it is `leak`ed), hands the keyboard back on a click in egui (`focus_parent`), and reports
-  titles and addresses back (`web.pages`). Control screenshots don't show the page (it isn't drawn by egui): `ui.inspect`'s
-  `web` says whether it loaded.
+  titles and addresses back (`web.pages`) (`web/windows.rs`). On macOS (`web/mac.rs`) the view is WebKit's,
+  and nothing can be cut out of a view there: the page goes in an `NSView` of its own that clips it
+  to the largest part no hole covers (`web_view::open_part`), through AppKit's safe `objc2`
+  bindings (no `unsafe`); an address `NSURL` can't read is percent-encoded or refused, never given
+  to `wry`, which would panic on it. Control screenshots don't show the page (it isn't drawn by
+  egui): `ui.inspect`'s `web` says whether it loaded; the Mac build server's `mac-look.sh` takes
+  the screen's capture.
 - Presentation tabs: `crates/pptx` (`monun-pptx`, layer 0, `zip` and `roxmltree` only) turns a .pptx
   into one HTML page of its slides (HTML and inline SVG; placeholders inherit from the layout and
   master by `idx`, then type; text levels stack `defaultTextStyle` < master `txStyles` < master,

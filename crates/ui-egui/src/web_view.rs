@@ -345,6 +345,57 @@ pub fn holes(area: Rect, over: &[Rect], ppp: f32) -> Vec<[i32; 4]> {
     out
 }
 
+/// The most holes [`open_part`] weighs one by one; past that it keeps clear of all of them at once.
+const OPEN_PART_HOLES: usize = 12;
+
+/// The largest part of a page `wide` × `high` that none of `holes` ([`Pane::holes`]) covers, as
+/// left, top, width and height from its top left corner, or `None` when they cover all of it. A
+/// macOS web view can't have holes cut out of it, so it shows only this part, and what floats over
+/// the page shows beside it.
+pub fn open_part(wide: u32, high: u32, holes: &[[i32; 4]]) -> Option<[u32; 4]> {
+    let (wide, high) = (i64::from(wide), i64::from(high));
+    // Left, top, right and bottom, inside the page.
+    let mut cut: Vec<[i64; 4]> = holes
+        .iter()
+        .map(|&[x, y, w, h]| {
+            let (x, y) = (i64::from(x), i64::from(y));
+            [x.clamp(0, wide), y.clamp(0, high), (x + i64::from(w)).clamp(0, wide), (y + i64::from(h)).clamp(0, high)]
+        })
+        .filter(|[l, t, r, b]| l < r && t < b)
+        .collect();
+    if cut.len() > OPEN_PART_HOLES {
+        let all = cut.iter().fold([wide, high, 0, 0], |a, c| [a[0].min(c[0]), a[1].min(c[1]), a[2].max(c[2]), a[3].max(c[3])]);
+        cut = vec![all];
+    }
+    // Every rectangle between the page's and the holes' edges that no hole reaches into.
+    let edges = |pick: fn(&[i64; 4]) -> [i64; 2], end: i64| {
+        let mut e: Vec<i64> = cut.iter().flat_map(pick).chain([0, end]).collect();
+        e.sort_unstable();
+        e.dedup();
+        e
+    };
+    let (xs, ys) = (edges(|c| [c[0], c[2]], wide), edges(|c| [c[1], c[3]], high));
+    let mut best: Option<([i64; 4], i64)> = None;
+    for (i, &left) in xs.iter().enumerate() {
+        for &right in xs.iter().skip(i + 1) {
+            for (j, &top) in ys.iter().enumerate() {
+                for &bottom in ys.iter().skip(j + 1) {
+                    let area = (right - left) * (bottom - top);
+                    if best.is_some_and(|(_, most)| area <= most) {
+                        continue;
+                    }
+                    if cut.iter().all(|c| c[0] >= right || c[2] <= left || c[1] >= bottom || c[3] <= top) {
+                        best = Some(([left, top, right - left, bottom - top], area));
+                    }
+                }
+            }
+        }
+    }
+    let ([x, y, w, h], _) = best?;
+    let px = |v: i64| u32::try_from(v).unwrap_or(0);
+    Some([px(x), px(y), px(w), px(h)])
+}
+
 /// The web tab in front whose page shows, when `pos` (points) is on it (its tool bar, the address
 /// line): the mouse's Back and Forward buttons pressed there go to the page
 /// ([`Order::Step`]). As drawn last frame.
@@ -651,6 +702,24 @@ mod tests {
         // The same twice is one hole; nothing over it, none.
         assert_eq!(holes(area, &[over[0], over[0]], 1.0).len(), 1);
         assert!(holes(area, &[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_page_on_a_mac_shows_the_largest_part_nothing_floats_over() {
+        assert_eq!(open_part(1000, 600, &[]), Some([0, 0, 1000, 600]), "all of it");
+        // The group panel slid out over its left edge: the rest of the page, beside it.
+        assert_eq!(open_part(1000, 600, &[[0, 0, 300, 600]]), Some([300, 0, 700, 600]));
+        // A tooltip at the top: the page under it.
+        assert_eq!(open_part(1000, 600, &[[10, -4, 80, 30]]), Some([0, 26, 1000, 574]));
+        // A dialog in the middle: the widest band beside it.
+        assert_eq!(open_part(1000, 600, &[[350, 200, 300, 150]]), Some([0, 350, 1000, 250]));
+        // A menu reaching in from the top right, and the memo at the bottom left.
+        assert_eq!(open_part(1000, 600, &[[700, 0, 300, 400], [0, 500, 200, 100]]), Some([0, 0, 700, 500]));
+        // Covered all over, or by many at once (one rectangle round them all).
+        assert_eq!(open_part(1000, 600, &[[-5, -5, 1010, 610]]), None);
+        let many: Vec<[i32; 4]> = (0..20).map(|i| [i * 10, 0, 5, 50]).collect();
+        assert_eq!(open_part(1000, 600, &many), Some([0, 50, 1000, 550]));
+        assert_eq!(open_part(0, 600, &[]), None, "a page of no width");
     }
 
     #[test]
