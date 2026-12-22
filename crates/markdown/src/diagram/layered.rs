@@ -70,7 +70,7 @@ const ALIGN_PASSES: usize = 12;
 /// Inside a group's frame, round its members.
 const GROUP_PAD: f32 = 16.0;
 /// A group's title: the renderer draws it 12 below the frame's top; this much more below it.
-const TITLE_BELOW: f32 = 10.0;
+const TITLE_BELOW: f32 = 16.0;
 /// Between two ranks with a group's frame between them and no label, outside the frames.
 const FRAME_GAP: f32 = 28.0;
 /// How far an arrow to its own node goes out of the node, and how far apart it leaves and comes back.
@@ -1320,6 +1320,35 @@ fn rank_mains(layers: &Layers) -> Vec<f32> {
             }
         }
     }
+    // Arrows coming into a node of a group across its title bend before its frame
+    // ([`clear_of_titles`]), or leaving one that way after it: room there for a fan of them to bend
+    // apart, with a label on the stretch before.
+    let mut fans = vec![0.0f32; count];
+    for group in layers.groups.iter().filter(|g| g.title.1 > 0.0) {
+        let ranks = group.members.iter().filter_map(|&m| layers.items.get(m)).map(|i| i.rank);
+        let (Some(first), Some(last)) = (ranks.clone().min(), ranks.max()) else { continue };
+        let (into, rank, gap) = match layers.title_side {
+            TitleSide::MainLow => (true, first, first.checked_sub(1)),
+            TitleSide::MainHigh => (false, last, Some(last)),
+            TitleSide::CrossLow => continue,
+        };
+        let Some(gap) = gap else { continue };
+        for &m in group.members.iter().filter(|&&m| layers.items.get(m).is_some_and(|i| i.rank == rank)) {
+            let fan: Vec<&Arrow> = layers
+                .arrows
+                .iter()
+                .filter(|a| !a.back && !a.looped && if into { a.path.last() == Some(&m) } else { a.path.first() == Some(&m) })
+                .collect();
+            if fan.len() < 2 {
+                continue;
+            }
+            let bend = staggered(fan.len() - 1);
+            let label = fan.iter().filter(|a| a.label_at.is_none()).filter_map(|a| a.label).map(|l| l.main + 2.0 * LABEL_MARGIN).fold(0.0, f32::max);
+            if let Some(slot) = fans.get_mut(gap) {
+                *slot = slot.max(bend + bend.max(label));
+            }
+        }
+    }
     // A group's frame, and its title, before its first rank and after its last.
     let mut before = vec![0.0f32; count];
     let mut after = vec![0.0f32; count];
@@ -1350,7 +1379,8 @@ fn rank_mains(layers: &Layers) -> Vec<f32> {
             Some(room) => room,
             None if frames > 0.0 => FRAME_GAP,
             None => RANK_GAP,
-        };
+        }
+        .max(fans.get(r).copied().unwrap_or(0.0));
         edge += d + frames + between;
     }
     mains
@@ -1618,6 +1648,7 @@ fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize, labels: &[
             label = Some(stop);
         }
         let labelled = if n == 0 && arrow.label_at.is_none() { arrow.label } else { None };
+        let ends = (arrow.path.get(n).copied().unwrap_or(first), arrow.path.get(n + 1).copied().unwrap_or(last));
         // Into and out of a stand-in carrying a label the arrow comes straight, bending away from it.
         let to_label = arrow.label_at.is_some() && arrow.path.get(n + 1) == arrow.label_at.as_ref();
         let from_label = arrow.label_at.is_some() && arrow.path.get(n) == arrow.label_at.as_ref();
@@ -1630,8 +1661,10 @@ fn route(layers: &Layers, mains: &[f32], i: usize, lanes: &mut usize, labels: &[
             _ if from_label => Bend::End(JOG),
             _ => Bend::Middle,
         };
-        let ends = (arrow.path.get(n).copied().unwrap_or(first), arrow.path.get(n + 1).copied().unwrap_or(last));
-        let turn = clear_turn(layers, mains, ends, (from, stop), turn_of(from, stop, bend), &others);
+        // It bends before the frame of a group it comes into across the group's title (or after one
+        // it leaves that way), not in the title's band.
+        let (lo, hi) = clear_of_titles(layers, ends, (from.main, stop.main));
+        let turn = clear_turn(layers, mains, ends, (from, stop), turn_of(at(lo, from.cross), at(hi, stop.cross), bend), &others);
         let (segment, run) = elbow(from, stop, bend, turn);
         points.extend(segment);
         if labelled.is_some() {
@@ -2038,6 +2071,14 @@ fn clear_turn(layers: &Layers, mains: &[f32], ends: (usize, usize), (a, b): (At,
             blocked.push((main - it.size.main / 2.0 - PASS_GAP, main + it.size.main / 2.0 + PASS_GAP));
         }
     }
+    // The band of a group's title the segment comes into (or leaves) its frame across.
+    let (free_lo, free_hi) = clear_of_titles(layers, ends, (a.main, b.main));
+    if free_hi < b.main {
+        blocked.push((free_hi - PASS_GAP, b.main));
+    }
+    if free_lo > a.main {
+        blocked.push((a.main, free_lo + PASS_GAP));
+    }
     let inside = |t: f32| blocked.iter().any(|&(b0, b1)| t > b0 && t < b1);
     // A label in the way: of the stretch across, of the run from `a` to the turn, or of the run on.
     let on_label = |t: f32| {
@@ -2060,6 +2101,28 @@ fn clear_turn(layers: &Layers, mains: &[f32], ends: (usize, usize), (a, b): (At,
     let nearest = |ok: &dyn Fn(f32) -> bool| places.iter().copied().filter(|&t| ok(t)).min_by(|x, y| (x - turn).abs().total_cmp(&(y - turn).abs()));
     let clear = nearest(&|t| !on_label(t));
     if inside(turn) { clear.or_else(|| nearest(&|_| true)).unwrap_or(turn) } else { clear.unwrap_or(turn) }
+}
+
+/// Along the flow, where a segment from item `p` (at `a`) to item `q` (at `b`) may bend: up to the
+/// frame of the outermost group with a title it comes into across the side the title is on (or from
+/// the frame of one it leaves that way). Between that frame's side and the nodes is the title's
+/// band: an arrow bending there ran across the title, drawn under it.
+fn clear_of_titles(layers: &Layers, (p, q): (usize, usize), (a, b): (f32, f32)) -> (f32, f32) {
+    let (Some(ip), Some(iq)) = (layers.items.get(p), layers.items.get(q)) else { return (a, b) };
+    let frames = |of: &Item, not: &Item| -> Vec<[f32; 4]> {
+        of.groups
+            .iter()
+            .filter(|g| !not.groups.contains(g))
+            .filter_map(|g| layers.groups.get(*g))
+            .filter(|group| group.title.1 > 0.0)
+            .map(|group| group.frame)
+            .collect()
+    };
+    match layers.title_side {
+        TitleSide::MainLow => (a, frames(iq, ip).iter().map(|f| f[0]).filter(|&e| e > a + 1.0).fold(b, f32::min)),
+        TitleSide::MainHigh => (frames(ip, iq).iter().map(|f| f[2]).filter(|&e| e < b - 1.0).fold(a, f32::max), b),
+        TitleSide::CrossLow => (a, b),
+    }
 }
 
 /// The points after `a` of a segment to `b`, bending once across the flow at `turn`, and its
@@ -2404,7 +2467,7 @@ mod tests {
         (layout, ours)
     }
 
-    const SAMPLES: [&str; 20] = [
+    const SAMPLES: [&str; 21] = [
         "flowchart LR\n    U[\"업로드<br>로컬 NAS /share/files\"] -->|\"sendFile 배치<br>ECM 등록 · 로컬 삭제\"| E[\"ECM 문서\"]\n    E -->|\"ECM 자동 변환\"| P[\"PDF 변환본\"]\n    E -->|\"OCR 마스킹 배치<br>editDocument 버전업\"| M[\"마스킹본<br>ECM 최신 버전\"]\n    P -->|\"뷰어 주석 저장<br>changePdf\"| P2[\"주석 PDF\"]\n    M --> D1[\"downloadFile<br>/api/cmmn/file/{fileId}\"]\n    P2 --> D2[\"downloadPdfFile<br>/api/cmmn/file/{fileId}/pdf\"]",
         "flowchart LR\n    A[\"운영 레거시 DB\"] -->|\"1 시험 이관<br>공고 1개 사람 + 첨부 메타\"| B[\"개발 DB\"]\n    N[\"운영 레거시 NAS\"] -->|\"2 그 파일만 임시 복사\"| L[\"로컬 폴더\"]\n    B --> APP[\"3 로컬 앱\"]\n    L --> APP\n    APP -->|\"4 해시 대조 · 이력 확인\"| X[\"5 같은 날 삭제\"]",
         "flowchart TD\n    A[시작] --> B{확인}\n    B -->|예| C[처리]\n    B -->|아니오| D[다시 보기]\n    D --> B",
@@ -2442,6 +2505,8 @@ mod tests {
         "flowchart TB\n    S[(\"판매 기록<br>예전 표\")]\n    L[(\"발급 대장<br>DOC_LEDGER<br>옮겨 온 표\")]\n    C[\"공통 모듈<br>대장 읽기(5년 안)<br>규칙 일곱 가지\"]\n    subgraph PT[\"고객 — 내 서류 신청(예전 화면)\"]\n        direction TB\n        PS[\"판매 행<br>목록 쿼리\"]\n        PL[\"예전 행 붙이기<br>appendRows\"]\n        PV[\"한 목록에 모두<br>골라서 신청\"]\n        PW[\"신청 저장 POST /api/docs<br>applyLedger — 대장 다시 읽기\"]\n        PS --> PV\n        PL --> PV\n        PV --> PW\n    end\n    subgraph AD[\"관리자 — 대장 발급 /docs/ledger\"]\n        direction TB\n        AN[\"발급 이력<br>GET history\"]\n        AF[\"발급 창 — 대장 찾기<br>GET list\"]\n        AI[\"발급 정보 창<br>POST issue\"]\n        AN -->|\"발급\"| AF\n        AF --> AI\n    end\n    S --> PS\n    L --> C\n    C --> PL\n    C --> AI\n    L --> AF\n    PW --> P[(\"발급본<br>DOC_ISSUED\")]\n    AI --> P\n    P -->|\"대장 행이 있으면 · 본인 N / 대리 Y\"| H[(\"연결 이력<br>DOC_LINK\")]\n    P -->|\"연결 행 없음\"| CI[\"예전 발급 관리<br>판매 발급만\"]\n    H -->|\"연결 행 있음\"| AN",
         // Five groups side by side, each reaching over many ranks, arrows between them all.
         "flowchart TB\n    subgraph HQ[\"본사 화면\"]\n        H1[\"1 메뉴 등록<br>빵 · 케이크 · 쿠키<br>음료 · 선물 세트\"]\n        H2[\"2 행사 · 추첨\"]\n        H6[\"6 재고 확인<br>수량 입력 · 마감 버튼\"]\n        HB[\"6 자동 마감 작업<br>영업 끝난 다음 날\"]\n    end\n    subgraph APP[\"주문 앱\"]\n        O1[\"2 주문\"]\n        O7[\"7 내 주문 · 영수증\"]\n    end\n    subgraph SHOP[\"매장 DB\"]\n        TP[(\"TEMPLATE<br>화면 모양 옛 · 새\")]\n        MN[(\"MENU<br>메뉴 · 분류\")]\n        BK[(\"BAKE_DAY<br>굽는 날\")]\n        FM[(\"FARM_ITEM<br>농장 재료 지정<br>옛 메뉴만\")]\n        EV[(\"EVENT<br>행사 · 기간\")]\n        OR[(\"ORDER<br>주문서 · 주문자 아이디\")]\n        WN[(\"WINNER<br>추첨 결과\")]\n        MB[(\"MEMBER<br>손님 아이디 · 카드 번호\")]\n        IN[(\"IN_HARVEST<br>들어온 수확 · 품목별\")]\n        IG[(\"IN_GRADE<br>등급별 수확\")]\n        SD[(\"STOCK_DAY<br>날짜별 남은 수량\")]\n        ST[(\"STOCK<br>판매율 · 마감 · 영수증 번호\")]\n    end\n    subgraph SHIP[\"배송 서버\"]\n        S3[\"3 보내기 /order<br>메뉴 · 주문자\"]\n        S5[\"5 받기 작업 매일<br>새벽 수확량<br>아침 등급표\"]\n        S7[\"7 다른 매장<br>재고 정보 제공\"]\n    end\n    subgraph FARM[\"협력 농장 farm.example — 밭\"]\n        F3[(\"FARM_ORDER<br>FARM_ORDER_ITEM<br>받은 메뉴 · 주문자\")]\n        F4[\"4 농부가 밭에서 수확<br>같은 아이디로 기록\"]\n        FH[(\"V_HARVEST<br>품목별 수확 기록\")]\n        FG[(\"V_GRADE<br>등급 분류<br>상품 · 보통 · 가공용\")]\n    end\n\n    TP -.->|\"어느 화면을 쓰나\"| H1\n    H1 --> MN\n    H1 --> BK\n    H1 -->|\"옛 메뉴만\"| FM\n    H2 --> EV\n    O1 --> OR\n    H2 --> WN\n    MN -->|\"3\"| S3\n    OR -->|\"3\"| S3\n    S3 --> F3\n    F4 --> FH\n    FH -->|\"등급으로 나눔\"| FG\n    FH --> S5\n    FG --> S5\n    S5 -->|\"5\"| IN\n    S5 -->|\"5\"| IG\n    FM -->|\"지정 재료\"| H6\n    IN -->|\"농부 = 주문자 아이디<br>옛 방식 확인\"| H6\n    IG -->|\"카드 = 손님 번호\"| MB\n    MB -->|\"새 수량 표시<br>선물 → 상품 · 그 밖 → 보통\"| H6\n    MB -->|\"보통 등급 열 개\"| HB\n    H6 --> SD\n    HB --> SD\n    SD --> ST\n    ST --> O7\n    ST --> S7\n    ST -.->|\"옛 메뉴만<br>마감 뒤 주문자 다시 보냄\"| S3",
+        // Two arrows into a group's first node from either side, under its two-line title.
+        "flowchart TB\n    A[\"손님 주문서 작성<br>포장 여부 — 미선택으로 제출\"] --> R[(\"주문 접수<br>BAKERY_ORDER<br>PACK_YN = N\")]\n    subgraph M[\"가게 주문 상세 — 포장 탭(packTab)\"]\n        direction TB\n        T[\"탭 열기<br>주문 접수가 끝난 건이면 늘 열림<br>OrderDetail checkTab\"]\n        F[\"조회 GET find<br>포장 문구 · 포장 여부 · 고를 수 있는지\"]\n        S[\"«포장합니다.» 선택 → [포장 저장]<br>확인 창 → POST pack\"]\n        T --> F --> S\n    end\n    R --> T\n    S -->|\"가게가 다시 확인<br>본인 · 주문 완료 · 지금 N\"| Y[(\"주문 접수<br>PACK_YN = Y<br>수정자 · 수정일시\")]\n    Y --> F2[\"화면 다시 조회 → 보기만\"]\n    G[\"점원 — 주문 관리 › 오늘<br>주문 목록 GET order\"] -->|\"행 누름\"| T",
     ];
 
     const GROUP_AND_DECISION: usize = 9;
@@ -2450,6 +2515,7 @@ mod tests {
     const ANSWERS_IN_GROUPS: usize = 15;
     const LONG_ARROWS: usize = 18;
     const FIVE_GROUPS: usize = 19;
+    const TITLE_CROSSED: usize = 20;
 
     fn meet(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[2] - 0.5 && b[0] < a[2] - 0.5 && a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5
@@ -2510,6 +2576,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_arrow_into_a_group_bends_before_its_frame_not_across_its_title() {
+        let mut checked = 0;
+        for source in SAMPLES.iter().filter(|s| s.starts_with("flowchart TB") || s.starts_with("flowchart TD")) {
+            let (layout, _) = laid(source);
+            for sub in layout.subgraphs.iter().filter(|s| !s.label.trim().is_empty()) {
+                // From the frame's top to below the title, across the frame.
+                let band = [sub.x, sub.y + 0.5, sub.x + sub.width, sub.y + 12.0 + sub.label_block.height];
+                for e in &layout.edges {
+                    for w in e.points.windows(2) {
+                        let (a, b) = (w[0], w[1]);
+                        if (a.1 - b.1).abs() < 0.01 && (a.0 - b.0).abs() > 0.5 {
+                            let across = [a.0.min(b.0), a.1, a.0.max(b.0), a.1];
+                            let inside = across[0] < band[2] && across[2] > band[0] && across[1] > band[1] && across[1] < band[3];
+                            assert!(!inside, "{source}: {} -> {} turns across the title of {}", e.from, e.to, sub.label);
+                        }
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 3, "the samples' titled groups");
+        // Both arrows into the first node turn above the frame, apart, and come in straight.
+        let (layout, _) = laid(SAMPLES[TITLE_CROSSED]);
+        let (Some(frame), Some(t)) = (layout.subgraphs.first(), layout.nodes.get("T")) else { panic!("the group and its first node") };
+        let turns: Vec<f32> = layout
+            .edges
+            .iter()
+            .filter(|e| e.to == "T")
+            .map(|e| {
+                assert!(e.points.len() >= 3, "{} -> T bends", e.from);
+                let [.., p, q] = e.points[..] else { panic!("{} -> T", e.from) };
+                assert!((p.0 - q.0).abs() < 0.01 && q.1 <= t.y + 0.5, "{} -> T comes in straight", e.from);
+                p.1
+            })
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|&y| y < frame.y - 4.0), "turns {turns:?} above the frame at {}", frame.y);
     }
 
     /// The distance from a point to a polyline.

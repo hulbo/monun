@@ -91,6 +91,7 @@ pub fn svg(source: &str, dark: bool) -> Result<String, String> {
 fn draw(source: &str, options: &RenderOptions) -> Result<String, mermaid_rs_renderer::ParseError> {
     let (layout, config, kind) = laid_out(source, options)?;
     let svg = cylinders(&mermaid_rs_renderer::render_svg(&layout, &options.theme, &config));
+    let svg = if kind == DiagramKind::Flowchart { titles_on_top(&svg, &layout, &options.theme) } else { svg };
     let svg = if matches!(kind, DiagramKind::Flowchart | DiagramKind::Er | DiagramKind::State) { without_label_borders(&svg) } else { svg };
     let svg = if kind == DiagramKind::Sequence { sequence::rect_fills(&svg) } else { svg };
     Ok(styled_text(&svg))
@@ -849,6 +850,42 @@ fn chain(line: &str) -> Option<Vec<&str>> {
     (parts.len() >= 5 && parts.iter().step_by(2).all(|p| !p.is_empty())).then_some(parts)
 }
 
+/// Round a group's title, the frame's colour it sits on over the arrows.
+const TITLE_PAD_X: f32 = 4.0;
+const TITLE_PAD_Y: f32 = 2.0;
+
+/// A flowchart's group titles drawn last, each on its frame's colour: the renderer drew them before
+/// the arrows, and an arrow coming into a group across its title hid the title's words.
+fn titles_on_top(svg: &str, layout: &mermaid_rs_renderer::Layout, theme: &Theme) -> String {
+    let mut svg = svg.to_owned();
+    let mut titles = String::new();
+    for sub in layout.subgraphs.iter().filter(|s| !s.label.trim().is_empty()) {
+        // The renderer writes a frame, then its title.
+        let frame =
+            format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"10\" ry=\"10\" ", sub.x, sub.y, sub.width, sub.height);
+        let Some(start) = svg.find(&frame).and_then(|at| svg.get(at..)?.find("/>").map(|e| at + e + 2)) else { continue };
+        let Some(text) = svg.get(start..).filter(|t| t.starts_with("<text ")).and_then(|t| t.get(..t.find("</text>")? + "</text>".len())) else {
+            continue;
+        };
+        let text = text.to_owned();
+        let (Some(before), Some(after)) = (svg.get(..start), svg.get(start + text.len()..)) else { continue };
+        svg = format!("{before}{after}");
+        let fill = sub.style.fill.as_deref().unwrap_or(&theme.cluster_background);
+        let fill = if fill == "none" || fill == "transparent" || fill.contains(['"', '<', '&']) { theme.background.as_str() } else { fill };
+        let (w, h) = (sub.label_block.width + 2.0 * TITLE_PAD_X, sub.label_block.height + 2.0 * TITLE_PAD_Y);
+        let (x, y) = (sub.x + sub.width / 2.0 - w / 2.0, sub.y + 12.0 - TITLE_PAD_Y);
+        titles.push_str(&format!("<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"{fill}\"/>"));
+        titles.push_str(&text);
+    }
+    match svg.rfind("</svg>") {
+        Some(end) => {
+            let (body, close) = svg.split_at(end);
+            format!("{body}{titles}{close}")
+        }
+        None => svg,
+    }
+}
+
 /// The SVG with the arrow labels' backgrounds kept and their outlines taken away: Mermaid's labels
 /// sit on their arrows without a frame.
 fn without_label_borders(svg: &str) -> String {
@@ -1176,5 +1213,20 @@ mod tests {
         for source in ["", "not a diagram at all"] {
             assert!(render(source, Options { dark: false, scale: 1.0 }).is_err(), "{source:?}");
         }
+    }
+
+    #[test]
+    fn a_group_title_is_drawn_over_the_arrows_on_its_frames_colour() {
+        let source = "flowchart TB\n    R[주문 접수] --> T\n    G[점원 주문 목록] -->|행 누름| T\n    subgraph M[\"가게 주문 상세 — 포장 탭(packTab)\"]\n        T[탭 열기] --> F[조회]\n    end\n    style M fill:#e3f2fd";
+        for dark in [false, true] {
+            let svg = svg(source, dark).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(svg.matches("가게 주문 상세").count(), 1, "the title once");
+            let (Some(title), Some(arrow)) = (svg.find("가게 주문 상세"), svg.rfind("class=\"edgePath\"")) else { panic!("{svg}") };
+            assert!(title > arrow, "after the arrows");
+            let before = svg.get(..title).unwrap_or_default();
+            let backing = before.rfind("<rect ").and_then(|r| before.get(r..)).unwrap_or_default();
+            assert!(backing.contains("fill=\"#e3f2fd\"") && !backing.contains("stroke"), "on its frame's colour: {backing}");
+        }
+        assert!(draws(source).width > 20);
     }
 }
