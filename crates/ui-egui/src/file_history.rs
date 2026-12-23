@@ -68,11 +68,12 @@ pub(crate) fn input(app: &mut SheetApp, ctx: &egui::Context) {
             None => steps.push(way),
         }
     }
+    let gesture = ends_gesture(ctx, back);
     for back in steps {
         // Back closes what shows over the files first: what holds it ([`hold_back`]: a
-        // diagram's window drawn in the app's own, on a phone), a GitHub dialog, the
-        // repository's list.
-        if back && (held(ctx) || crate::github::back_to_files(app)) {
+        // diagram's window drawn in the app's own, on a phone, or a document's list of headings
+        // or the group panel a tap opened), a GitHub dialog, the repository's list.
+        if back && (gesture || held(ctx) || crate::github::back_to_files(app)) {
             continue;
         }
         step(app, back);
@@ -85,9 +86,9 @@ fn back_held_id() -> egui::Id {
 }
 
 /// Something shown over the files that Back closes, drawn by the app itself (a diagram's window
-/// on a phone, which has no windows of the system's), says so each frame it shows: Back is then
-/// left to it, and goes back no file.
-#[cfg_attr(not(feature = "diagrams"), allow(dead_code))]
+/// on a phone, which has no windows of the system's; a document's list of headings or the group
+/// panel, opened by a tap), says so each frame it shows: Back is then left to it
+/// ([`back_pressed`]), and goes back no file.
 pub(crate) fn hold_back(ctx: &egui::Context) {
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(back_held_id(), frame));
@@ -97,6 +98,33 @@ pub(crate) fn hold_back(ctx: &egui::Context) {
 fn held(ctx: &egui::Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     ctx.data(|d| d.get_temp::<u64>(back_held_id())).is_some_and(|f| f + 1 >= frame)
+}
+
+/// Whether Back is pressed this frame: the key (a phone's back) or the mouse's button.
+pub(crate) fn back_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(Key::BrowserBack) || i.pointer.button_pressed(PointerButton::Extra1))
+}
+
+/// Where [`closed_by_press`] notes the press.
+fn press_id() -> egui::Id {
+    egui::Id::unique("monun.file_history.closed_by_press")
+}
+
+/// A press elsewhere closed something a tap had opened over the files. It may be the start of a
+/// phone's back gesture: the app gets its touch at the screen's edge before the system takes it
+/// over, never to be lifted here. The Back that ends the gesture was for what has closed, and goes
+/// back no file ([`ends_gesture`]).
+pub(crate) fn closed_by_press(ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.any_down()) && !back_pressed(ctx) {
+        ctx.data_mut(|d| d.insert_temp(press_id(), true));
+    }
+}
+
+/// Whether a Back pressed now (`back`) ends the gesture whose press closed something
+/// ([`closed_by_press`]). A finger lifted in the app since, or pressed again, was no such gesture.
+fn ends_gesture(ctx: &egui::Context, back: bool) -> bool {
+    let another = ctx.input(|i| i.pointer.any_released() || i.pointer.any_pressed());
+    ctx.data_mut(|d| if another || back { d.remove_temp::<bool>(press_id()) } else { None }).unwrap_or(false) && !another
 }
 
 /// Brings the file before (`back`) or after the one in front to the front; whether there was one.

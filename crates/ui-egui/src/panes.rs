@@ -132,7 +132,8 @@ fn tucked(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
     // The files' scroll bars start below it (also while the panel is out, so they don't jump).
     app.group_handle = Some(zone);
     // A finger leaves no pointer behind once lifted: a panel a finger opened or touched stays out
-    // until a press elsewhere, Escape, or a file picked in it ([`tuck_after_pick`]).
+    // until a press elsewhere, Escape, a phone's Back, or a file picked in it
+    // ([`tuck_after_pick`]).
     let touched = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
     let Some(since) = app.group_peek else {
         if handle(&ctx, t, zone, name) {
@@ -156,11 +157,18 @@ fn tucked(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
     });
     let busy = egui::Popup::is_any_open(&ctx) || ctx.dragged_id().is_some() || ctx.input(|i| i.pointer.any_down());
     let pressed_away = !on && ctx.input(|i| i.pointer.any_pressed());
-    if pressed_away || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    let back = by_touch && crate::file_history::back_pressed(&ctx);
+    if pressed_away || back || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         app.group_peek = None;
         ctx.data_mut(|d| d.remove::<bool>(touch_id()));
+        if pressed_away {
+            crate::file_history::closed_by_press(&ctx);
+        }
     } else if on || busy || by_touch {
         app.group_peek = Some(now);
+        if by_touch {
+            crate::file_history::hold_back(&ctx);
+        }
     } else if now - since > LINGER {
         app.group_peek = None;
     } else {

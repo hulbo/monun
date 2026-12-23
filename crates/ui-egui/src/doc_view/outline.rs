@@ -73,7 +73,8 @@ struct Card {
     doc: Doc,
     /// When the pointer was last on it.
     since: f64,
-    /// Opened by a tap, which leaves no pointer behind: it stays until a press elsewhere or a pick.
+    /// Opened by a tap, which leaves no pointer behind: it stays until a press elsewhere, a pick or
+    /// Back.
     tapped: bool,
     /// Not drawn yet: its list starts with the heading being read in sight.
     fresh: bool,
@@ -283,14 +284,22 @@ pub(super) fn show(app: &mut SheetApp, ui: &mut Ui, (doc, mode): (Doc, Mode), ar
     let on = pointer.is_some_and(|p| rect.contains(p) || zone.contains(p));
     let (down, pressed) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_pressed()));
     let away = pressed && !on && !first;
-    if away || (picked.is_some() && card.tapped) || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    // A phone's Back closes a card a tap opened, as it does what else shows over the files.
+    let back = card.tapped && crate::file_history::back_pressed(&ctx);
+    if away || back || (picked.is_some() && card.tapped) || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         state.card = None;
+        if away {
+            crate::file_history::closed_by_press(&ctx);
+        }
     } else if on || down || (card.tapped && pointer.is_none()) {
         card.since = now;
     } else if now - card.since > LINGER {
         state.card = None;
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(LINGER));
+    }
+    if state.card.as_ref().is_some_and(|c| c.tapped) {
+        crate::file_history::hold_back(&ctx);
     }
 
     if let Some(line) = picked.and_then(|i| list.get(i)).map(|h| h.line) {

@@ -786,6 +786,90 @@ fn key_press(h: &mut egui_kittest::Harness<'static, SheetApp>, key: egui::Key, h
     h.run_steps(3);
 }
 
+/// One finger, as egui-winit sends it: a touch the system takes over (`Cancel`) is never let go.
+fn touch(h: &mut egui_kittest::Harness<'static, SheetApp>, phase: egui::TouchPhase, pos: egui::Pos2) {
+    use egui::{Event, Modifiers, PointerButton::Primary, TouchPhase};
+    let button = |pressed| Event::PointerButton { pos, button: Primary, pressed, modifiers: Modifiers::NONE };
+    let ev = &mut h.input_mut().events;
+    ev.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(0), phase, pos, force: None });
+    match phase {
+        TouchPhase::Start => ev.extend([Event::PointerMoved(pos), button(true)]),
+        TouchPhase::Move => ev.push(Event::PointerMoved(pos)),
+        TouchPhase::End => ev.extend([button(false), Event::PointerGone]),
+        TouchPhase::Cancel => ev.push(Event::PointerGone),
+    }
+    h.run_steps(2);
+}
+
+fn tap(h: &mut egui_kittest::Harness<'static, SheetApp>, pos: egui::Pos2) {
+    touch(h, egui::TouchPhase::Start, pos);
+    touch(h, egui::TouchPhase::End, pos);
+    h.run_steps(3);
+}
+
+/// A phone's back gesture: a swipe from the screen's left edge, whose touch the app gets until the
+/// system takes it over, then Back as the finger is lifted.
+fn back_gesture(h: &mut egui_kittest::Harness<'static, SheetApp>) {
+    touch(h, egui::TouchPhase::Start, egui::pos2(0.5, 600.0));
+    touch(h, egui::TouchPhase::Move, egui::pos2(12.0, 600.0));
+    touch(h, egui::TouchPhase::Cancel, egui::pos2(30.0, 600.0));
+    key_press(h, egui::Key::BrowserBack, 0);
+}
+
+/// Two documents open, the second in front with two headings; their titles.
+fn two_documents() -> (egui_kittest::Harness<'static, SheetApp>, [String; 2]) {
+    let mut h = harness(Session::new());
+    let titles = [(); 2].map(|()| {
+        h.state_mut().run("file.new", json!({"document": true})).unwrap();
+        h.run_steps(2);
+        front_title(&h)
+    });
+    h.state_mut().run("doc.setText", json!({"text": "# First\n\ntext\n\n## Second\n\nmore\n"})).unwrap();
+    h.run_steps(3);
+    (h, titles)
+}
+
+#[test]
+fn back_closes_a_tapped_list_of_headings_before_it_goes_to_the_file_before() {
+    let (mut h, titles) = two_documents();
+    let listed = |h: &egui_kittest::Harness<'static, SheetApp>| h.query_by_role_and_label(egui::accesskit::Role::Link, "Second").is_some();
+    let bars = h.get_by_label("Contents").rect().center();
+    // Back from a button, then from the edge gesture, whose touch closes the list first.
+    for back in [|h: &mut _| key_press(h, egui::Key::BrowserBack, 0), back_gesture] {
+        tap(&mut h, bars);
+        assert!(listed(&h), "a tap opens it, and it stays");
+        back(&mut h);
+        assert!(!listed(&h), "closed by back");
+        assert_eq!(front_title(&h), titles[1], "the same file still");
+    }
+    // Closed by a tap elsewhere, the next back is the files'.
+    tap(&mut h, bars);
+    tap(&mut h, egui::pos2(500.0, 600.0));
+    assert!(!listed(&h), "closed by the tap");
+    back_gesture(&mut h);
+    assert_eq!(front_title(&h), titles[0], "back goes to the file before");
+}
+
+#[test]
+fn back_tucks_a_group_panel_a_finger_took_out_before_it_goes_to_the_file_before() {
+    let (mut h, titles) = two_documents();
+    h.state_mut().ui.group_tucked = true;
+    h.run_steps(3);
+    // The panel's handle shows while it is tucked.
+    let handle =
+        |h: &egui_kittest::Harness<'static, SheetApp>| h.query_by_role_and_label(egui::accesskit::Role::Button, "Groups").map(|n| n.rect().center());
+    for back in [|h: &mut _| key_press(h, egui::Key::BrowserBack, 0), back_gesture] {
+        let at = handle(&h).expect("tucked");
+        tap(&mut h, at);
+        assert!(handle(&h).is_none(), "a tap on the handle takes it out");
+        back(&mut h);
+        assert!(handle(&h).is_some(), "tucked by back");
+        assert_eq!(front_title(&h), titles[1], "the same file still");
+    }
+    back_gesture(&mut h);
+    assert_eq!(front_title(&h), titles[0], "then back goes to the file before");
+}
+
 #[test]
 fn the_back_and_forward_keys_go_between_the_files_as_the_buttons_do() {
     // A keyboard's Back and Forward keys, and on Android a mouse's buttons and the back gesture.
