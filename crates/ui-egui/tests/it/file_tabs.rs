@@ -851,6 +851,23 @@ fn back_closes_a_tapped_list_of_headings_before_it_goes_to_the_file_before() {
 }
 
 #[test]
+fn a_finger_gets_taller_rows_in_the_list_of_headings_than_a_mouse() {
+    let (mut h, _) = two_documents();
+    let row = |h: &egui_kittest::Harness<'static, SheetApp>| {
+        h.query_by_role_and_label(egui::accesskit::Role::Link, "Second").map(|n| n.rect().height().round())
+    };
+    let bars = h.get_by_label("Contents").rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(bars));
+    h.run_steps(10);
+    assert_eq!(row(&h), Some(24.0), "under the pointer");
+    h.input_mut().events.push(egui::Event::PointerGone);
+    h.run_steps(40);
+    assert_eq!(row(&h), None, "gone with the pointer");
+    tap(&mut h, bars);
+    assert_eq!(row(&h), Some(36.0), "at a tap");
+}
+
+#[test]
 fn back_tucks_a_group_panel_a_finger_took_out_before_it_goes_to_the_file_before() {
     let (mut h, titles) = two_documents();
     h.state_mut().ui.group_tucked = true;

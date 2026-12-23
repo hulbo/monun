@@ -29,9 +29,11 @@ const PITCH_MIN: f32 = 5.0;
 /// (seconds).
 const DWELL: f64 = 0.08;
 const LINGER: f64 = 0.25;
-/// The card: its width, a row's height, the room around the rows.
+/// The card: its width, a row's height (under a mouse, and in a card a finger opened), the room
+/// around the rows.
 const CARD_W: f32 = 264.0;
 const ROW: f32 = 24.0;
+const ROW_TOUCH: f32 = 36.0;
 const PAD: f32 = 6.0;
 /// How often a heading gone to is scrolled to again: blocks not seen yet have an estimated height,
 /// so the first scroll lands near it.
@@ -76,6 +78,8 @@ struct Card {
     /// Opened by a tap, which leaves no pointer behind: it stays until a press elsewhere, a pick or
     /// Back.
     tapped: bool,
+    /// Its rows' height: a finger that opened it gets taller ones, not to hit the next.
+    row: f32,
     /// Not drawn yet: its list starts with the heading being read in sight.
     fresh: bool,
 }
@@ -273,12 +277,13 @@ pub(super) fn show(app: &mut SheetApp, ui: &mut Ui, (doc, mode): (Doc, Mode), ar
         if !rested && !resp.clicked() {
             return;
         }
-        state.card = Some(Card { doc, since: now, tapped: resp.clicked(), fresh: true });
+        let finger = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+        state.card = Some(Card { doc, since: now, tapped: resp.clicked(), row: if finger { ROW_TOUCH } else { ROW }, fresh: true });
         state.over = None;
     }
     let Some(card) = state.card.as_mut() else { return };
     let first = std::mem::take(&mut card.fresh);
-    let (rect, picked) = titles(&ctx, t, (doc, first), (area, zone.top()), list, here);
+    let (rect, picked) = titles(&ctx, t, (doc, first, card.row), (area, zone.top()), list, here);
 
     let pointer = ctx.pointer_hover_pos();
     let on = pointer.is_some_and(|p| rect.contains(p) || zone.contains(p));
@@ -316,20 +321,20 @@ pub(super) fn show(app: &mut SheetApp, ui: &mut Ui, (doc, mode): (Doc, Mode), ar
 
 /// The card of the headings' titles over the document in `area`, its top at `top`: each with its
 /// bar, indented by its step, cut where it is longer than the card (the whole title under the
-/// pointer). Opening (`first`) it shows the heading being read (`here`). Returns where it is and
-/// the heading clicked.
+/// pointer), in a row of `height`. Opening (`first`) it shows the heading being read (`here`).
+/// Returns where it is and the heading clicked.
 fn titles(
     ctx: &Context,
     t: &Tokens,
-    (doc, first): (Doc, bool),
+    (doc, first, height): (Doc, bool, f32),
     (area, top): (Rect, f32),
     list: &[Heading],
     here: Option<usize>,
 ) -> (Rect, Option<usize>) {
     let at = pos2(area.left() + 4.0, top);
     let width = CARD_W.min(area.width() - 12.0).max(80.0);
-    let room = (area.bottom() - 8.0 - top - 2.0 * PAD).max(3.0 * ROW);
-    let all = list.len() as f32 * ROW;
+    let room = (area.bottom() - 8.0 - top - 2.0 * PAD).max(3.0 * height);
+    let all = list.len() as f32 * height;
     let mut picked = None;
     let shadow = ctx.global_style().visuals.popup_shadow;
     let card = Area::new(Id::unique("monun.doc_outline_card")).order(Order::Middle).fixed_pos(at).constrain(false).show(ctx, |ui| {
@@ -341,14 +346,14 @@ fn titles(
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut scroll = egui::ScrollArea::vertical().id_salt(("monun.doc_outline_titles", doc)).max_height(room).auto_shrink([false, true]);
             if first {
-                let middle = here.map_or(0.0, |i| (i as f32 + 0.5) * ROW - room / 2.0);
+                let middle = here.map_or(0.0, |i| (i as f32 + 0.5) * height - room / 2.0);
                 scroll = scroll.vertical_scroll_offset(middle.min(all - room).max(0.0));
             }
             // Rows of one height, so only those in view are laid out.
-            scroll.show_rows(ui, ROW, list.len(), |ui, rows| {
+            scroll.show_rows(ui, height, list.len(), |ui, rows| {
                 for i in rows {
                     let Some(heading) = list.get(i) else { continue };
-                    if row(ui, t, heading, Place::of(i, here)) {
+                    if row(ui, t, height, heading, Place::of(i, here)) {
                         picked = Some(i);
                     }
                 }
@@ -358,9 +363,9 @@ fn titles(
     (card.response.rect, picked)
 }
 
-/// One of the card's rows. Whether it was clicked.
-fn row(ui: &mut Ui, t: &Tokens, heading: &Heading, place: Place) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+/// One of the card's rows, of `height`. Whether it was clicked.
+fn row(ui: &mut Ui, t: &Tokens, height: f32, heading: &Heading, place: Place) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &heading.title));
     if resp.hovered() {
         ui.painter().rect_filled(rect, 5.0, t.hover);
