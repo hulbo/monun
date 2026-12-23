@@ -9,6 +9,7 @@
 
 mod diagram;
 mod editor;
+mod outline;
 pub(crate) use editor::even_code_rows;
 mod preview;
 
@@ -87,6 +88,8 @@ pub struct State {
     select: Option<(usize, usize)>,
     /// The find bar, when open.
     pub(crate) find: Option<Find>,
+    /// The headings' bars at the document's edge.
+    outline: outline::Outline,
 }
 
 /// The find bar: what is looked for, what replaces it, and which match is current.
@@ -167,13 +170,18 @@ impl State {
         chosen.unwrap_or_else(|| *self.modes.entry((uid, sheet)).or_insert(if text.trim().is_empty() { Mode::Split } else { Mode::View }))
     }
     fn blocks(&mut self, text: &str) -> Arc<Vec<Block>> {
-        match &self.parsed {
-            Some((t, blocks)) if t == text => blocks.clone(),
-            _ => {
-                let blocks = Arc::new(monun_markdown::parse(text));
-                self.parsed = Some((text.to_owned(), blocks.clone()));
-                blocks
-            }
+        parsed(&mut self.parsed, text)
+    }
+}
+
+/// The blocks of `text`, read again only when it isn't the one `last` was ([`State::parsed`]).
+fn parsed(last: &mut Option<(String, Arc<Vec<Block>>)>, text: &str) -> Arc<Vec<Block>> {
+    match last {
+        Some((t, blocks)) if t == text => blocks.clone(),
+        _ => {
+            let blocks = Arc::new(monun_markdown::parse(text));
+            *last = Some((text.to_owned(), blocks.clone()));
+            blocks
         }
     }
 }
@@ -229,6 +237,8 @@ fn memo_menu(app: &SheetApp) -> Option<bool> {
 
 /// Room left of Side by Side's rendered document, for the memos' marks.
 const MARKS_ROOM: f32 = 18.0;
+/// How far a page in a narrow window moves over for the headings' bars, left of the memos' marks.
+const BARS_SHIFT: f32 = 20.0;
 
 /// Brings line `line` of the document in front into view: the rendered document scrolls to it,
 /// and while the text shows the editor's caret goes there too.
@@ -633,20 +643,19 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         find_bar(app, ui, mode, &t);
     }
     let area = ui.available_rect_before_wrap();
-    let body = if app.ui.doc_outline && kind == TextKind::Markdown {
-        let side = Rect::from_min_max(area.min, pos2(area.left() + contents_width(area), area.bottom()));
-        outline(app, ui, side, mode, &t);
-        Rect::from_min_max(pos2(side.right(), area.top()), area.max)
-    } else {
-        area
-    };
-    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+    let headings = if kind == TextKind::Markdown { outline::headings(&mut app.doc_view, mode) } else { Arc::default() };
+    let bars = outline::shown(&headings);
+    let to_heading = outline::settle(&mut app.doc_view, ui.ctx(), doc);
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
     match mode {
-        Mode::View => view(app, &mut body_ui, z, &t),
-        Mode::Split => edit(app, &mut body_ui, z, &t),
+        Mode::View => view(app, &mut body_ui, z, bars, &t),
+        Mode::Split => edit(app, &mut body_ui, z, to_heading, &t),
         Mode::Edit => text_only(app, &mut body_ui, z, &t),
     }
     ui.allocate_rect(area, Sense::hover());
+    if bars {
+        outline::show(app, ui, (doc, mode), area, &headings, &t);
+    }
     // Ctrl+wheel over the document zooms it, in the steps and with the glide the grid's has.
     let (zoom_delta, now) = ui.input(|i| (i.zoom_delta(), i.time));
     if zoom_delta != 1.0 && ui.rect_contains_pointer(area) {
@@ -663,24 +672,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     idle_commit(app, ui.ctx());
 }
 
-/// The headings of the document, indented by level; a click goes to one.
-fn outline(app: &mut SheetApp, ui: &mut Ui, rect: Rect, mode: Mode, t: &Tokens) {
-    let text = app.doc_view.draft.as_ref().map(|d| d.text.clone()).unwrap_or_default();
-    let headings = headings(&app.doc_view.blocks(&text));
-    let lang = app.ui.language;
-    let entries: Vec<Entry<'_>> =
-        headings.iter().map(|(level, title, _)| Entry { indent: level.saturating_sub(1), title, bold: *level == 1 }).collect();
-    let chosen = contents_panel(ui, rect, t, lang.tr("Contents"), lang.tr("Headings (# Title) show here."), &entries);
-    if let Some(line) = chosen.and_then(|i| headings.get(i)).map(|(_, _, line)| *line) {
-        app.doc_view.scroll_to = Some(line);
-        if mode != Mode::View {
-            app.doc_view.goto_line = Some(line);
-            app.doc_view.focus_editor = true;
-        }
-    }
-}
-
-/// One line of the contents beside a document: a heading, or a PDF's bookmark.
+/// One line of the contents beside a PDF, Word or 한글 file's pages: a heading, or a PDF's bookmark.
+#[cfg(any(feature = "pdf", feature = "word", feature = "hwp"))]
 pub(crate) struct Entry<'a> {
     /// Steps in from the left (12 px each).
     pub indent: u8,
@@ -690,6 +683,7 @@ pub(crate) struct Entry<'a> {
 
 /// The contents beside a document, in `rect`: its title, then `entries` indented by level, or
 /// `empty` when there are none. Returns the entry clicked.
+#[cfg(any(feature = "pdf", feature = "word", feature = "hwp"))]
 pub(crate) fn contents_panel(ui: &mut Ui, rect: Rect, t: &Tokens, title: &str, empty: &str, entries: &[Entry<'_>]) -> Option<usize> {
     ui.painter().rect_filled(rect, 0.0, t.ribbon);
     ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, t.ribbon_border));
@@ -723,25 +717,9 @@ pub(crate) fn contents_panel(ui: &mut Ui, rect: Rect, t: &Tokens, title: &str, e
 }
 
 /// The width of the contents beside a document in `area`.
+#[cfg(any(feature = "pdf", feature = "word", feature = "hwp"))]
 pub(crate) fn contents_width(area: Rect) -> f32 {
     (area.width() * 0.25).clamp(140.0, 260.0)
-}
-
-/// Every heading of `blocks` (in lists and quotes too): level, text, line.
-fn headings(blocks: &[Block]) -> Vec<(u8, String, usize)> {
-    fn walk(out: &mut Vec<(u8, String, usize)>, blocks: &[Block]) {
-        for b in blocks {
-            match b {
-                Block::Heading { level, text, line } => out.push((*level, text.iter().map(|s| s.text.as_str()).collect(), *line)),
-                Block::List { items, .. } => items.iter().for_each(|i| walk(out, &i.blocks)),
-                Block::Quote { blocks, .. } => walk(out, blocks),
-                _ => {}
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(&mut out, blocks);
-    out
 }
 
 /// The find bar under the tool bar: what to look for, the count, previous and next, and with
@@ -962,9 +940,9 @@ pub(crate) fn keyboard(app: &mut SheetApp, ui: &mut Ui, mode: Mode, kind: TextKi
     }
 }
 
-/// The strip above the document: Edit, Side by Side and View, then Contents, Fit Width and
-/// Find, and while the text shows the formatting buttons. In a window too narrow for them all it
-/// scrolls sideways, with the wheel as the sheet tabs do. Returns the mode to draw this frame.
+/// The strip above the document: Edit, Side by Side and View, then Fit Width and Find, and while
+/// the text shows the formatting buttons. In a window too narrow for them all it scrolls sideways,
+/// with the wheel as the sheet tabs do. Returns the mode to draw this frame.
 fn toolbar(app: &mut SheetApp, ui: &mut Ui, ids: (u64, usize), mode: Mode, t: &Tokens) -> Mode {
     tool_strip(ui, t, |ui| toolbar_items(app, ui, ids, mode, t))
 }
@@ -1068,12 +1046,6 @@ fn toolbar_items(app: &mut SheetApp, ui: &mut Ui, (uid, sheet): (u64, usize), mu
         }
     }
     separator(ui, t);
-    let on = app.ui.doc_outline;
-    let outline =
-        ui.add(egui::Button::selectable(on, egui::RichText::new(lang.tr("Contents")).font(theme::ui_font(13.0))).min_size(vec2(28.0, 26.0)));
-    if outline.on_hover_text(lang.tr("Show the headings beside the document")).clicked() {
-        app.ui.doc_outline = !on;
-    }
     // Each document's own, kept in its file like its mode.
     let (_, fit) = chosen_view(app);
     let fit_width =
@@ -1198,8 +1170,8 @@ fn view_jump(app: &SheetApp, ctx: &egui::Context) -> Option<Jump> {
     })
 }
 
-/// View mode: the rendered document, centred.
-fn view(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
+/// View mode: the rendered document, centred, clear of the headings' `bars` where they show.
+fn view(app: &mut SheetApp, ui: &mut Ui, z: f32, bars: bool, t: &Tokens) {
     let Some((key, text)) = app.doc_view.draft.as_ref().map(|d| ((d.uid, d.sheet), d.text.clone())) else { return };
     let blocks = app.doc_view.blocks(&text);
     let lang = app.ui.language;
@@ -1242,10 +1214,13 @@ fn view(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
     let (mut marked, mut linked) = (None, None);
     let shown = scroll.show(ui, |ui| {
         // Room either side, the left for the memos' marks and the links.
-        let from = ui.max_rect().left() + 6.0;
-        let room = if links.is_empty() { 80.0 } else { 80.0 + 2.0 * crate::memos::LINK_ROOM };
-        let width = (PAGE_WIDTH * z).min(ui.available_width() - room).max(120.0);
-        let margin = ((ui.available_width() - width) / 2.0).max(0.0);
+        let from = ui.max_rect().left() + if bars { outline::ROOM - 2.0 } else { 6.0 };
+        let side = if links.is_empty() { 40.0 } else { 40.0 + crate::memos::LINK_ROOM };
+        let width = (PAGE_WIDTH * z).min(ui.available_width() - 2.0 * side).max(120.0);
+        let spare = (ui.available_width() - width).max(0.0);
+        // In a narrow window the page moves over for the bars, into the room on its right.
+        let least = if bars { side + BARS_SHIFT } else { 0.0 };
+        let margin = (spare / 2.0).max(least).min(spare);
         ui.horizontal_top(|ui| {
             ui.add_space(margin);
             ui.vertical(|ui| {
@@ -1292,8 +1267,9 @@ fn text_only(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
     ui.allocate_rect(area, Sense::hover());
 }
 
-/// Side by Side: the editor on the left, the divider, the rendered document on the right.
-fn edit(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
+/// Side by Side: the editor on the left, the divider, the rendered document on the right, which
+/// follows the editor unless both are on their way to a heading (`to_heading`).
+fn edit(app: &mut SheetApp, ui: &mut Ui, z: f32, to_heading: bool, t: &Tokens) {
     let area = ui.available_rect_before_wrap();
     let split = app.doc_view.split.unwrap_or(0.5).clamp(0.2, 0.8);
     let mid = area.left() + area.width() * split;
@@ -1317,7 +1293,7 @@ fn edit(app: &mut SheetApp, ui: &mut Ui, z: f32, t: &Tokens) {
     let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left));
     let top = editor::show(app, &mut left_ui, z, t, Mode::Split);
     // The rendered document follows the editor: scrolling the text brings its blocks into view.
-    if top.is_some() && top != app.doc_view.editor_top {
+    if !to_heading && top.is_some() && top != app.doc_view.editor_top {
         app.doc_view.scroll_to = app.doc_view.scroll_to.or(top);
     }
     app.doc_view.editor_top = top;

@@ -179,7 +179,7 @@ pub struct UiState {
     pub memos: Vec<memos::DocMemo>,
     /// How Markdown files were last shown, most recent first (their .md keeps the text only).
     pub doc_views: Vec<DocViewMemory>,
-    /// Contents (the headings) shows beside Markdown documents.
+    /// Contents (the headings or bookmarks) shows beside PDF, Word and 한글 files' pages.
     pub doc_outline: bool,
 }
 

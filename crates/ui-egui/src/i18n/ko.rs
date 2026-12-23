@@ -1889,8 +1889,6 @@ const MORE: &[(&str, &str)] = &[
     ("Export All Sheets as a Web Page…", "모든 시트를 웹 페이지로 내보내기…"),
     ("Export This Sheet as a Web Page…", "현재 시트를 웹 페이지로 내보내기…"),
     ("Contents", "목차"),
-    ("Headings (# Title) show here.", "제목(# 제목)이 여기에 나옵니다."),
-    ("Show the headings beside the document", "문서 옆에 제목 목록을 보여 줍니다"),
     ("Find and replace in the document (Ctrl+F, Ctrl+H)", "문서에서 찾기·바꾸기 (Ctrl+F, Ctrl+H)"),
     ("Find:", "찾기:"),
     ("Text to find", "찾을 내용"),

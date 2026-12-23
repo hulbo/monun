@@ -539,7 +539,7 @@ fn an_unsaved_markdown_file_waits_for_a_save_before_memos() {
 }
 
 #[test]
-fn a_markdown_file_opens_again_where_it_was_being_read_with_contents_as_left() {
+fn a_markdown_file_opens_again_where_it_was_being_read() {
     let path = std::env::temp_dir().join(format!("monun-doc-line-{}.md", std::process::id()));
     let text: String = (0..300).map(|i| format!("Paragraph {i} of the plan.\n\n")).collect();
     std::fs::write(&path, text).unwrap();
@@ -547,9 +547,6 @@ fn a_markdown_file_opens_again_where_it_was_being_read_with_contents_as_left() {
     let mut h = harness(Session::new());
     h.state_mut().run("file.open", json!({"path": path})).unwrap();
     h.run_steps(4);
-    h.get_by_label("Contents").click();
-    h.run_steps(2);
-    assert!(h.state().ui.doc_outline, "Contents is the interface's, kept with its settings");
     // Scroll well down, then close the file.
     let over = h.get_by_label("Paragraph 3 of the plan.").rect().center();
     for _ in 0..12 {

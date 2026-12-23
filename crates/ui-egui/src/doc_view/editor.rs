@@ -575,11 +575,11 @@ pub(super) fn lay_out_ahead(
     layouts.ahead(ctx, look, query, text, || job_of(text, code, &font, &colors, wrap, query), budget)
 }
 
-/// The room left of the editor's text: its margin, and for SQL and plain text the line numbers'
-/// column (as wide as the most digits the text's lines need, at least three).
+/// The room left of the editor's text: for Markdown its headings' bars, for SQL and plain text the
+/// line numbers' column (as wide as the most digits the text's lines need, at least three).
 fn text_margin(ui: &Ui, kind: TextKind, text: &str, font: &FontId) -> f32 {
     if kind == TextKind::Markdown {
-        return MARGIN;
+        return super::outline::ROOM;
     }
     let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
     let digits = lines.to_string().len().max(3) as f32;

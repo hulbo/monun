@@ -319,15 +319,86 @@ fn find_counts_matches_and_replace_all_is_one_step() {
     assert_eq!(doc_text(&h, 1), "# Plan\n\nbuy AAA, then AAA again\n", "one undo takes back every replacement");
 }
 
+fn point(h: &mut Harness, at: egui::Pos2) {
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.run_steps(6);
+}
+
+/// A heading's row in the card the bars at the document's edge open into.
+fn heading_row<'a>(h: &'a Harness, title: &'a str) -> Option<egui::Rect> {
+    h.query_by_role_and_label(egui::accesskit::Role::Link, title).map(|n| n.rect())
+}
+
+/// The first heading's text in the rendered document of that name.
+fn heading_text(h: &Harness, title: &str) -> Option<egui::Rect> {
+    h.query_by_role_and_label(egui::accesskit::Role::Label, title).map(|n| n.rect())
+}
+
 #[test]
-fn the_contents_panel_goes_to_a_heading() {
+fn the_headings_bars_open_under_the_pointer_and_go_to_a_heading() {
+    let part = |n: usize| format!("## Part {n}\n\n{}", "Some text to read.\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n".repeat(12));
+    let text = format!("# Bakery\n\n{}", (1..=6).map(part).collect::<String>());
+    let mut h = with_document(&text);
+    h.run_steps(4);
+    let bars = h.get_by_label("Contents").rect();
+    assert!(heading_row(&h, "Part 5").is_none(), "only the bars until the pointer comes");
+    point(&mut h, bars.center());
+    let row = heading_row(&h, "Part 5").expect("the card lists the headings");
+    assert!(row.left() < bars.right() && row.width() > 150.0, "over the bars, wide enough to read");
+    // A click goes there at once, however far: the heading comes to the top of the view.
+    let click = |h: &mut Harness, at: egui::Pos2| {
+        point(h, at);
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(8);
+    };
+    click(&mut h, row.center());
+    let top = heading_text(&h, "Part 5").expect("in view").top();
+    assert!((bars.top() - 30.0..bars.top() + 40.0).contains(&top), "Part 5 is at {top}, the document's top near {}", bars.top());
+    // The card stays while the pointer is on it, for another; it goes once the pointer leaves.
+    let row = heading_row(&h, "Part 2").expect("still open");
+    click(&mut h, row.center());
+    assert!((bars.top() - 30.0..bars.top() + 40.0).contains(&heading_text(&h, "Part 2").expect("in view").top()));
+    point(&mut h, egui::pos2(900.0, 500.0));
+    h.run_steps(10);
+    assert!(heading_row(&h, "Part 2").is_none(), "gone with the pointer");
+}
+
+#[test]
+fn a_document_with_one_heading_or_none_has_no_bars() {
+    for text in ["# Plan\n\ntext\n", "text only\n"] {
+        let h = with_document(text);
+        assert!(h.query_by_label("Contents").is_none(), "{text:?}");
+    }
+}
+
+#[test]
+fn the_headings_bars_start_below_the_tucked_group_panels_handle() {
+    let mut h = with_document("# First\n\ntext\n\n## Second\n\nmore\n");
+    let bars = h.get_by_label("Contents").rect();
+    let app = h.state_mut();
+    app.file_tabs = true;
+    app.ui.group_panel = true;
+    app.ui.group_tucked = true;
+    app.ui.side_left = true;
+    h.run_steps(4);
+    let handle = h.get_by_role_and_label(egui::accesskit::Role::Button, "Groups").rect();
+    let moved = h.get_by_label("Contents").rect();
+    assert!(handle.left() < bars.right(), "it stands on the bars' side");
+    assert!(moved.top() > handle.bottom(), "{moved:?} below {handle:?}");
+}
+
+#[test]
+fn a_heading_picked_while_editing_takes_the_caret_there() {
     let mut h = with_document("# First\n\ntext\n\n## Second\n\nmore\n");
     h.get_by_label("Edit").click();
     h.run_steps(3);
+    // A click (a tap has no pointer to keep the card open with) opens the card until a pick.
     h.get_by_label("Contents").click();
     h.run_steps(3);
-    // The panel lists the headings; the first "Second" is the panel's, drawn before the document.
-    h.get_all_by_label("Second").next().expect("the panel lists the heading").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Link, "Second").click();
     h.run_steps(4);
     h.input_mut().events.push(Event::Text("Z".into()));
     h.run_steps(3);
